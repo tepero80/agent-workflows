@@ -1,0 +1,7 @@
+# Compound Engineering project defaults
+# ce-config-template-version: 3
+
+plan_skip_scoping_confirm: true
+cross_model_review_mode: off
+work_engine_mode: off
+auto_babysit: false
