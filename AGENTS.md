@@ -4,7 +4,8 @@
 
 ## 작업에 맞는 스킬
 
-- 방향 탐색은 `ce-ideate`, 제품 결정이 필요한 요구사항은 `ce-brainstorm`, 여러 작업 단위가 필요한 변경은 `ce-plan`, 구현 준비가 된 계획이나 명확한 소규모 변경은 `ce-work`를 사용한다. 원인을 모르는 결함은 `ce-debug`를 사용한다. 진단만 요청했으면 진단에서 마친다.
+- 방향 탐색은 `ce-ideate`, 제품 결정이 필요한 요구사항은 `ce-brainstorm`, 원인을 모르는 결함은 `ce-debug`를 사용한다. 진단만 요청했으면 진단에서 마친다.
+- 구현 준비가 된 계획이 있으면 `ce-work`로 이어간다. 계획이 없으면 새 공개 인터페이스나 진입점, 기존 계약 변경, 또는 별도로 검증할 구현 단위가 둘 이상인 요청에 **먼저 `ce-plan`**을 사용한다. 요구사항이 선명해도 이 순서는 적용된다. 예를 들어 라이브러리 변경과 별도 CLI 추가는 각각 검증할 구현 단위다. 기존 함수의 한 가지 동작과 그 회귀 테스트처럼 단일 변경인 요청은 바로 `ce-work`를 사용한다.
 - 검증한 작업에서 잘못된 전제나 재발 가능한 결함이 밝혀지면 마무리 시점에 `ce-compound mode:non-interactive`로 교훈을 남긴다. `docs/solutions/`는 관련 해결 사례를 찾는 곳이고 `docs/plans/`는 CE 계획의 기본 경로다. 기존 교훈의 점검은 `ce-compound refresh`를 쓰며, `ce-compound-refresh`는 기존 이름을 명시한 요청에만 쓴다.
 - `ce-bakeoff`, `ce-code-review`, `ce-doc-review`, `ce-explain`, `ce-noslop`, `ce-optimize`, `ce-pov`, `ce-prototype`, `ce-retro`, `ce-simplify-code`, `ce-strategy`, `ce-test-browser`는 관련 요청 또는 이미 시작한 CE 단계에서 필요할 때 사용한다. `ce-work`가 수행한 검토를 반복하지 않는다.
 - `ce-worktree`, `ce-commit`, `ce-commit-push-pr`, `ce-babysit-pr`, `ce-resolve-pr-feedback`, `ce-proof`, `ce-handoff`, `ce-riffrec-feedback-analysis`는 요청의 의도와 부수 효과에 대한 권한을 확인한 뒤 사용한다. `lfg`는 구현부터 푸시, PR, CI까지 맡기는 의도가 명확한 경우에만 사용한다.
