@@ -1,12 +1,14 @@
 """Command line access for the knowledge factory."""
 
 import argparse
+from itertools import chain
 import json
 from pathlib import Path
 import subprocess
 import sys
 
-from knowledge_factory.queue import process_pending, search_pending
+from knowledge_factory.queue import process_pending, search_pending_matches
+from knowledge_factory.search import SearchQuery, ranked_results
 from knowledge_factory.store import KnowledgeStore
 
 
@@ -18,6 +20,7 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     find = sub.add_parser("search")
     find.add_argument("query")
+    find.add_argument("--project", type=Path, help="Root of the project to search")
     update = sub.add_parser("update")
     update.add_argument("path")
     update.add_argument("changes", help="JSON object of corrected fields")
@@ -26,11 +29,18 @@ def main():
     process.add_argument("--effort")
     args = parser.parse_args()
     try:
-        root = Path(subprocess.check_output(
-            ["git", "rev-parse", "--show-toplevel"], text=True
-        ).strip())
+        if args.action == "search" and args.project is not None:
+            root = args.project.resolve()
+            if not root.is_dir():
+                raise ValueError(f"Project directory does not exist: {root}")
+        else:
+            root = Path(subprocess.check_output(
+                ["git", "rev-parse", "--show-toplevel"], text=True
+            ).strip())
         if args.action == "search":
-            matches = search_pending(root, args.query) + KnowledgeStore(root).search(args.query)
+            query = SearchQuery(args.query)
+            matches = ranked_results(chain(search_pending_matches(root, query),
+                                           KnowledgeStore(root).search_matches(query)))
             print(json.dumps(matches, ensure_ascii=False, default=str))
         elif args.action == "update":
             changes = json.loads(args.changes)

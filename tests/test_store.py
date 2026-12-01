@@ -58,6 +58,31 @@ class KnowledgeStoreTests(unittest.TestCase):
     def test_empty_query_is_empty(self):
         self.assertEqual(self.store.search(" "), [])
 
+    def test_search_matches_text_without_topic_aliases(self):
+        english = self.store.capture({"title": "AI adoption and industry developments"})
+        korean = self.store.capture({"title": "AI 트렌드와 도입 사례"})
+        self.store.capture({"title": "Email adoption and industry developments"})
+        self.assertEqual([match["path"] for match in self.store.search("AI adoption")],
+                         [english])
+        self.assertEqual([match["path"] for match in self.store.search("AI 트렌드")],
+                         [korean])
+        self.assertEqual(self.store.search("인공지능 트랜드"), [])
+
+    def test_search_tolerates_a_typo_in_a_korean_word(self):
+        path = self.store.capture({"title": "카탈로그 검증"})
+        self.assertEqual([match["path"] for match in self.store.search("카탈로구 검증")], [path])
+        self.assertEqual(self.store.search("카탈로구 배포"), [])
+
+    def test_search_still_matches_separated_phrase_words(self):
+        path = self.store.capture({"title": "Enterprise teams decreased spending"})
+        self.assertEqual([match["path"] for match in self.store.search("enterprise spending")],
+                         [path])
+
+    def test_excerpt_keeps_match_after_unicode_expansion(self):
+        self.store.capture({"title": "ß " * 180 + "재사용 검증"})
+        [match] = self.store.search("재사용 검증")
+        self.assertIn("재사용 검증", match["excerpt"])
+
     def test_old_lock_file_does_not_block_record_update(self):
         path = self.store.capture({"title": "one"})
         path.with_suffix(".lock").write_text("stale", encoding="utf-8")

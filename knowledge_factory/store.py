@@ -10,6 +10,7 @@ import tempfile
 import uuid
 
 from knowledge_factory.hooks import _session_lock
+from knowledge_factory.search import SearchQuery, ranked_results
 
 class _VisibleText(HTMLParser):
     def __init__(self):
@@ -94,10 +95,11 @@ class KnowledgeStore:
         return path
 
     def search(self, query):
-        terms = str(query).casefold().split()
-        if not terms:
-            return []
-        results = []
+        return ranked_results(self.search_matches(SearchQuery(query)))
+
+    def search_matches(self, query):
+        if not query.terms:
+            return
         for directory in ("knowledge", "plans", "solutions", "verification", "ideation"):
             base = self.root / "docs" / directory
             if not base.exists():
@@ -113,10 +115,9 @@ class KnowledgeStore:
                     text = " ".join(parser.parts)
                 else:
                     text = path.read_text(encoding="utf-8-sig")
-                folded = text.casefold()
-                if all(term in folded for term in terms):
-                    results.append({"path": path, "excerpt": self._excerpt(text, terms[0])})
-        return results
+                if (match := query.match(text)) is not None:
+                    rank, excerpt = match
+                    yield rank, {"path": path, "excerpt": excerpt}
 
     def _read_record(self, path):
         try:
@@ -144,10 +145,3 @@ class KnowledgeStore:
                 path.unlink(missing_ok=True)
             raise
         return path
-
-    @staticmethod
-    def _excerpt(text, term):
-        normalized = " ".join(text.split())
-        position = normalized.casefold().find(term)
-        start = max(0, position - 100)
-        return normalized[start : start + 300]

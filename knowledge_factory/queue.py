@@ -3,6 +3,7 @@
 import hashlib
 import json
 from knowledge_factory.hooks import CaptureError, _redact, _session_lock, _state_root
+from knowledge_factory.search import SearchQuery, ranked_results
 from knowledge_factory.store import KnowledgeStore
 from knowledge_factory.summarize import SummaryError, summarize
 
@@ -73,18 +74,20 @@ def process_pending(root, model="gpt-6.1-terra", effort="low"):
 
 def search_pending(root, query):
     """Find matching unprocessed evidence without presenting it as a summary."""
-    terms = str(query).casefold().split()
-    if not terms:
-        return []
-    results = []
+    return ranked_results(search_pending_matches(root, SearchQuery(query)))
+
+
+def search_pending_matches(root, query):
+    if not query.terms:
+        return
     for path in sorted(pending_directory(root).glob("*.json")):
         try:
             item = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             continue
         text = "\n".join(item["content"])
-        if all(term in text.casefold() for term in terms):
-            results.append({"path": path, "excerpt": text[:300], "pending": True})
-    return results
+        if (match := query.match(text)) is not None:
+            rank, excerpt = match
+            yield rank, {"path": path, "excerpt": excerpt, "pending": True}
 
 

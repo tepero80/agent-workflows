@@ -24,7 +24,7 @@
 
 # 조사 기록
 
-- 조사나 테스트를 시작하기 전에 `python -m knowledge_factory search "<검색어>"`로 관련 기록과 CE 산출물을 확인한다. 과거 결과를 새 근거와 비교하고 출처와 검증 범위를 전달한다.
+- 조사나 테스트를 시작하기 전에 [날리지팩토리의 기존 근거 찾기](knowledge_factory/README.md#기존-근거-찾기)를 따른다. 현재 질문에서 찾을 표현을 뽑고, 관련 조사 기록과 CE 산출물의 원문을 확인한다.
 - 훅이 제공한 세션 ID와 기록 경로가 있을 때, 조사 시작 전에 `python -m knowledge_factory.hooks start --session <ID> --transcript <경로>`로 구간을 열고 단계가 끝나면 `python -m knowledge_factory.hooks end --session <ID> --transcript <경로>`로 기록한다. 경로를 사용할 수 없거나 기록이 실패하면 사용자에게 알린다.
 - 조사 구간을 닫기 전에 확인한 결과, 출처, 테스트 환경, 비교·중단 이유를 대화에 간결하게 남긴다.
-- 동일한 질문과 비교 가능한 환경에서 기존 지식의 결론이 바뀌면 `python -m knowledge_factory update <기록 경로> '<변경할 필드의 JSON>'`으로 이전 내용을 보존하며 갱신한다.
+- 조사나 테스트를 마치면 [날리지팩토리의 결과 갱신과 교훈 전달](knowledge_factory/README.md#결과-갱신과-교훈-전달)을 따른다. 같은 질문과 비교 가능한 환경에서 결론이 바뀌면 기존 이력을 보존하고, 재사용할 값이 있는 검증된 교훈은 근거와 함께 `ce-compound mode:non-interactive`에 전달한다.
