@@ -11,6 +11,9 @@ from knowledge_factory.store import KnowledgeStore
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="action", required=True)
     find = sub.add_parser("search")

@@ -1,5 +1,8 @@
 import json
 import io
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -168,6 +171,20 @@ class HookTests(unittest.TestCase):
              patch("sys.stdin", io.StringIO(json.dumps(self.event))), redirect_stdout(output):
             hooks.main()
         self.assertFalse(json.loads(output.getvalue())["continue"])
+
+    def test_hook_reads_utf8_event_when_system_encoding_differs(self):
+        event = {"hook_event_name": "UserPromptSubmit", "session_id": "test",
+                 "transcript_path": None, "prompt": "한글 😀"}
+        script = ("import pathlib,sys; from knowledge_factory import hooks; "
+                  "hooks._project_root=lambda: pathlib.Path(sys.argv[1]); "
+                  "sys.argv=['hooks','hook']; hooks.main()")
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "cp949"
+        result = subprocess.run([sys.executable, "-c", script, str(self.root)],
+                                input=json.dumps(event, ensure_ascii=False).encode("utf-8"),
+                                capture_output=True, env=env)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("hookSpecificOutput", json.loads(result.stdout.decode("utf-8")))
 
 
 if __name__ == "__main__":
