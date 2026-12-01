@@ -1,2 +1,4 @@
 .compound-engineering/*.local.yaml
 .context/compound-engineering/
+__pycache__/
+*.pyc

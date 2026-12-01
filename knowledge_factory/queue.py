@@ -1,0 +1,90 @@
+"""Process saved research checkpoints and expose them to later searches."""
+
+import hashlib
+import json
+from knowledge_factory.hooks import CaptureError, _redact, _session_lock, _state_root
+from knowledge_factory.store import KnowledgeStore
+from knowledge_factory.summarize import SummaryError, summarize
+
+
+def pending_directory(root):
+    return _state_root(root) / "pending"
+
+
+def process_pending(root, model="gpt-6.1-terra", effort="low"):
+    """Summarize pending checkpoints. Failed entries remain available for retry."""
+    directory = pending_directory(root)
+    failures = []
+    processed = []
+    if not directory.exists():
+        return {"processed": processed, "failures": failures}
+    items = []
+    for path in directory.glob("*.json"):
+        try:
+            item = json.loads(path.read_text(encoding="utf-8"))
+            items.append((item.get("start_offset", 0), path, item))
+        except (OSError, ValueError) as exc:
+            failures.append({"path": str(path), "error": str(exc)})
+    failed_windows = set()
+    store = KnowledgeStore(root)
+    for _, path, item in sorted(items, key=lambda entry: (entry[0], str(entry[1]))):
+        window = item.get("window_id", item.get("id", path.stem))
+        if window in failed_windows:
+            continue
+        lock_id = hashlib.sha256(str(window).encode("utf-8")).hexdigest()
+        try:
+            with _session_lock(root, "queue-" + lock_id, timeout=130):
+                if not path.exists():
+                    continue
+                item = json.loads(path.read_text(encoding="utf-8"))
+                content = item.get("content")
+                if not isinstance(content, list) or not all(isinstance(x, str) for x in content):
+                    raise ValueError("Invalid pending content")
+                previous = store.get(window)
+                processed_ids = previous.get("processed_checkpoint_ids", []) if previous else []
+                if item["id"] in processed_ids:
+                    path.unlink()
+                    continue
+                context = "\n".join(content)
+                if previous:
+                    prior_summary = {
+                        key: value for key, value in previous.items()
+                        if key not in {"history", "processed_checkpoint_ids"}
+                    }
+                    context = ("Earlier research summary:\n"
+                               + json.dumps(prior_summary, ensure_ascii=False)
+                               + "\nNew evidence:\n" + context)
+                result = summarize(_redact(context), model=model, effort=effort)
+                result["id"] = window
+                result["capture"] = {key: item.get(key) for key in
+                                     ("session_id", "event", "start_offset", "end_offset")}
+                result["processed_checkpoint_ids"] = processed_ids + [item["id"]]
+                if previous:
+                    store.update(store._record_path(window), result)
+                else:
+                    store.capture(result)
+                path.unlink()
+                processed.append(item["id"])
+        except (OSError, ValueError, KeyError, SummaryError, CaptureError) as exc:
+            failed_windows.add(window)
+            failures.append({"path": str(path), "error": str(exc)})
+    return {"processed": processed, "failures": failures}
+
+
+def search_pending(root, query):
+    """Find matching unprocessed evidence without presenting it as a summary."""
+    terms = str(query).casefold().split()
+    if not terms:
+        return []
+    results = []
+    for path in sorted(pending_directory(root).glob("*.json")):
+        try:
+            item = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        text = "\n".join(item["content"])
+        if all(term in text.casefold() for term in terms):
+            results.append({"path": path, "excerpt": text[:300], "pending": True})
+    return results
+
+
