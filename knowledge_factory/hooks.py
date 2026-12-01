@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -46,10 +47,10 @@ def _atomic_json(path, value):
 
 
 @contextmanager
-def _session_lock(root, session):
+def _session_lock(root, session, timeout=2):
     lock = _state_root(root) / "locks" / (_validate_session(session) + ".lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + timeout
     stream = lock.open("a+b")
     try:
         if os.name == "nt":
@@ -109,16 +110,28 @@ def start(root, session, transcript):
             if existing.get("active"):
                 raise CaptureError("research window already active")
         _atomic_json(marker, {"active": True, "transcript": str(transcript),
-                              "offset": transcript.stat().st_size})
+                              "offset": transcript.stat().st_size,
+                              "window_id": uuid.uuid4().hex})
     return {"active": True}
 
 
 def _redact(text):
-    text = re.sub(r"(?i)((?:api[_-]?key|access[_-]?token|token|password|secret)[\"']?\s*[:=]\s*[\"']?)[^\"'\s,;}}]+",
+    text = re.sub(r"(?is)-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?-----END [^-\r\n]*PRIVATE KEY-----",
+                  "[REDACTED PRIVATE KEY]", text)
+    name = r"\b[a-z0-9_-]*(?:api[_-]?key|access[_-]?key|access[_-]?token|token|password|secret|private[_-]?key|authorization)[a-z0-9_-]*"
+    if re.search(rf"(?i){name}\\+[\"']\s*[:=]", text):
+        return "[REDACTED ESCAPED SENSITIVE CONTENT]"
+    if re.search(rf"(?i){name}[\"']?\s*[:=]\s*[{{\[]", text):
+        return "[REDACTED SENSITIVE STRUCTURED CONTENT]"
+    text = re.sub(rf"(?is)({name}[\"']?\s*[:=]\s*)([\"'`])(?:\\.|(?!\2).)*\2",
+                  lambda match: match.group(1) + match.group(2) + "[REDACTED]" + match.group(2), text)
+    if re.search(rf"(?i){name}[\"']?\s*[:=]\s*[\"'`](?!\[REDACTED\])", text):
+        return "[REDACTED INCOMPLETE SENSITIVE CONTENT]"
+    text = re.sub(rf"(?i)({name}[\"']?\s*[:=]\s*[\"']?)[^\"'\s,;}}]+",
                   r"\1[REDACTED]", text)
-    text = re.sub(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?bearer\s+)[^\"'\s,;}}]+",
+    text = re.sub(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?)[^\"'\r\n,;}}]+",
                   r"\1[REDACTED]", text)
-    return re.sub(r"\b(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]{8,}\b", "[REDACTED]", text)
+    return re.sub(r"\b(?:(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]{8,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b", "[REDACTED]", text)
 
 
 def _extract(data):
@@ -130,7 +143,7 @@ def _extract(data):
         raise CaptureError("transcript ends with an incomplete event")
     output = []
     known = {"response_item", "event_msg", "session_meta", "turn_context", "compacted",
-             "token_usage_record", "world_state"}
+             "token_usage_record", "world_state", "inter_agent_communication_metadata"}
     for line in lines:
         try:
             item = json.loads(line)
@@ -176,6 +189,8 @@ def _capture(root, session, transcript, event, finish=False):
             raise CaptureError("research marker is unreadable") from exc
         if not marker.get("active"):
             return {"saved": 0}
+        if not marker.get("window_id"):
+            marker["window_id"] = uuid.uuid4().hex
         transcript = _transcript_path(transcript)
         if str(transcript) != marker.get("transcript"):
             raise CaptureError("transcript differs from the marked research window")
@@ -195,6 +210,7 @@ def _capture(root, session, transcript, event, finish=False):
             pending = _state_root(root) / "pending" / (identity + ".json")
             _atomic_json(pending, {
                 "id": identity, "session_id": session, "event": event,
+                "window_id": marker["window_id"],
                 "start_offset": offset, "end_offset": end_offset,
                 "transcript_path": str(transcript), "content": output,
             })

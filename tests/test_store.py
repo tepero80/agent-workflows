@@ -58,6 +58,12 @@ class KnowledgeStoreTests(unittest.TestCase):
     def test_empty_query_is_empty(self):
         self.assertEqual(self.store.search(" "), [])
 
+    def test_old_lock_file_does_not_block_record_update(self):
+        path = self.store.capture({"title": "one"})
+        path.with_suffix(".lock").write_text("stale", encoding="utf-8")
+        self.store.update(path, {"summary": "updated"})
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["summary"], "updated")
+
 
 if __name__ == "__main__":
     unittest.main()

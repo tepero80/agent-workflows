@@ -61,6 +61,21 @@ class HookTests(unittest.TestCase):
         self.assertEqual(result["saved"], 1)
         self.assertEqual(hooks.handle_event(self.event, self.root)["saved"], 0)
 
+    def test_existing_marker_without_window_id_keeps_one_window(self):
+        hooks.start(self.root, self.event["session_id"], self.transcript)
+        marker = hooks._marker_path(self.root, self.event["session_id"])
+        original = json.loads(marker.read_text(encoding="utf-8"))
+        original.pop("window_id")
+        marker.write_text(json.dumps(original), encoding="utf-8")
+        self.append("first observation")
+        hooks.handle_event(self.event, self.root)
+        self.append("second observation")
+        hooks.end(self.root, self.event["session_id"], self.transcript)
+        directory = self.root / ".context/compound-engineering/knowledge-factory/pending"
+        records = [json.loads(path.read_text(encoding="utf-8")) for path in directory.glob("*.json")]
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]["window_id"], records[1]["window_id"])
+
     def test_simultaneous_hooks_do_not_duplicate_data(self):
         hooks.start(self.root, self.event["session_id"], self.transcript)
         self.append("한 번만 기록해야 하는 결과")
@@ -109,6 +124,41 @@ class HookTests(unittest.TestCase):
         self.assertEqual(hooks.end(self.root, self.event["session_id"], self.transcript)["saved"], 1)
         pending = list((self.root / ".context/compound-engineering/knowledge-factory/pending").glob("*.json"))
         self.assertIn("synthetic result", pending[0].read_text(encoding="utf-8"))
+
+    def test_inter_agent_metadata_does_not_interrupt_capture(self):
+        hooks.start(self.root, self.event["session_id"], self.transcript)
+        self.append("first research observation")
+        with self.transcript.open("a", encoding="utf-8") as output:
+            output.write(json.dumps({"type": "inter_agent_communication_metadata", "payload": {}}) + "\n")
+        self.append("second research observation")
+        self.assertEqual(hooks.end(self.root, self.event["session_id"], self.transcript)["saved"], 1)
+        pending = list((self.root / ".context/compound-engineering/knowledge-factory/pending").glob("*.json"))
+        saved = pending[0].read_text(encoding="utf-8")
+        self.assertIn("first research observation", saved)
+        self.assertIn("second research observation", saved)
+
+    def test_aws_and_basic_credentials_are_redacted_before_storage(self):
+        hooks.start(self.root, self.event["session_id"], self.transcript)
+        self.append('AWS_SECRET_ACCESS_KEY=synthetic-secret-value Authorization: Basic c3ludGhldGljOnRlc3Q=\n{"password": "alpha beta"}')
+        hooks.end(self.root, self.event["session_id"], self.transcript)
+        pending = list((self.root / ".context/compound-engineering/knowledge-factory/pending").glob("*.json"))
+        saved = pending[0].read_text(encoding="utf-8")
+        self.assertNotIn("synthetic-secret-value", saved)
+        self.assertNotIn("c3ludGhldGljOnRlc3Q=", saved)
+        self.assertNotIn("alpha", saved)
+        self.assertNotIn("beta", saved)
+
+    def test_multiline_and_escaped_credentials_are_fully_redacted(self):
+        self.assertNotIn("second", hooks._redact('password="first\\\"second"'))
+        self.assertNotIn("second", hooks._redact('password="first\nsecond"'))
+        self.assertNotIn("nested-secret", hooks._redact('password={"nested":"nested-secret"}'))
+        self.assertNotIn("synthetic-secret", hooks._redact(r'{\"password\":\"synthetic-secret\"}'))
+        self.assertNotIn("synthetic secret", hooks._redact('PASSWORD = `synthetic secret`'))
+        self.assertNotIn("secret", hooks._redact('PASSWORD = `synthetic secret`'))
+        self.assertNotIn("more-secret", hooks._redact('PASSWORD = `synthetic secret\nmore-secret'))
+        self.assertNotIn("next-secret", hooks._redact('password="unterminated-secret\nnext-secret'))
+        self.assertNotIn("synthetic-key-data", hooks._redact(
+            "-----BEGIN PRIVATE KEY-----\nsynthetic-key-data\n-----END PRIVATE KEY-----"))
 
     def test_precompact_capture_error_stops_compaction(self):
         output = io.StringIO()

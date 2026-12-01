@@ -7,9 +7,9 @@ import json
 import os
 from pathlib import Path
 import tempfile
-import time
 import uuid
 
+from knowledge_factory.hooks import _session_lock
 
 class _VisibleText(HTMLParser):
     def __init__(self):
@@ -42,39 +42,39 @@ class KnowledgeStore:
             raise ValueError("A record requires a title")
         self.records.mkdir(parents=True, exist_ok=True)
         data = copy.deepcopy(record)
-        identifier = str(data.setdefault("id", uuid.uuid4().hex))
+        if "id" not in data:
+            data["id"] = uuid.uuid4().hex
+        identifier = str(data["id"])
         if not identifier:
             raise ValueError("A record id cannot be empty")
-        name = hashlib.sha256(identifier.encode("utf-8")).hexdigest()
-        path = self.records / (name + ".json")
+        path = self._record_path(identifier)
         data.setdefault("history", [])
         temporary = self._write_temp(data)
         try:
             try:
                 os.link(temporary, path)
             except FileExistsError:
-                # A repeated event must not rewrite an existing record.
                 pass
         finally:
             temporary.unlink(missing_ok=True)
         return path
 
+    def get(self, identifier):
+        path = self._record_path(identifier)
+        try:
+            return self._read_record(path)
+        except FileNotFoundError:
+            return None
+
+    def _record_path(self, identifier):
+        name = hashlib.sha256(str(identifier).encode("utf-8")).hexdigest()
+        return self.records / (name + ".json")
+
     def update(self, path, changes):
         path = Path(path).resolve()
         if path.parent != self.records.resolve() or path.suffix != ".json":
             raise ValueError("Record must be inside the knowledge store")
-        lock = path.with_suffix(".lock")
-        deadline = time.monotonic() + 5
-        while True:
-            try:
-                descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                os.close(descriptor)
-                break
-            except FileExistsError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Record is locked")
-                time.sleep(0.05)
-        try:
+        with _session_lock(self.root, "record-" + path.stem):
             data = self._read_record(path)
             previous = {key: value for key, value in data.items() if key != "history"}
             history = data.get("history", [])
@@ -91,8 +91,6 @@ class KnowledgeStore:
                 os.replace(temporary, path)
             finally:
                 temporary.unlink(missing_ok=True)
-        finally:
-            lock.unlink(missing_ok=True)
         return path
 
     def search(self, query):
