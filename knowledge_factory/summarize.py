@@ -12,7 +12,7 @@ class SummaryError(RuntimeError):
 
 _TEXT_FIELDS = ("title", "question", "summary", "scope")
 _ARRAY_FIELDS = ("sources", "findings", "finding_evidence", "decisions", "tests")
-_FIELDS = (*_TEXT_FIELDS, *_ARRAY_FIELDS)
+SUMMARY_FIELDS = (*_TEXT_FIELDS, *_ARRAY_FIELDS)
 _EFFORTS = {"low", "medium", "high", "xhigh"}
 _SCHEMA = {
     "type": "object",
@@ -23,7 +23,7 @@ _SCHEMA = {
             for field in _ARRAY_FIELDS
         },
     },
-    "required": list(_FIELDS),
+    "required": list(SUMMARY_FIELDS),
     "additionalProperties": False,
 }
 
@@ -104,7 +104,7 @@ def summarize(text, model="gpt-6.1-terra", effort="low", timeout=120):
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise SummaryError("Summary process returned invalid JSON") from exc
 
-    if not isinstance(result, dict) or set(result) != set(_FIELDS):
+    if not isinstance(result, dict) or set(result) != set(SUMMARY_FIELDS):
         raise SummaryError("Summary does not match the expected fields")
     if not all(isinstance(result[field], str) and result[field].strip() for field in _TEXT_FIELDS):
         raise SummaryError("Summary text fields must be nonempty strings")

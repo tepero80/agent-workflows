@@ -7,11 +7,9 @@ from knowledge_factory.hooks import CaptureError, _atomic_json, _redact, _sessio
 from knowledge_factory.paths import ProjectPaths
 from knowledge_factory.search import SearchQuery, ranked_results
 from knowledge_factory.store import KnowledgeStore
-from knowledge_factory.summarize import SummaryError, summarize
+from knowledge_factory.summarize import SUMMARY_FIELDS, SummaryError, summarize
 
 _PROCESS_ERRORS = (OSError, ValueError, KeyError, SummaryError, CaptureError)
-_SUMMARY_FIELDS = ("title", "question", "summary", "scope", "sources", "findings",
-                   "finding_evidence", "decisions", "tests")
 
 
 def pending_directory(root):
@@ -24,26 +22,29 @@ def process_pending(root, model="gpt-6.1-terra", effort="low"):
     failures = []
     processed = []
     items = []
-    for directory in store.paths.pending_directories():
+    directories = (store.paths.pending_directories() if store.paths.write_state == store.paths.state
+                   else [store.paths.pending])
+    for directory in directories:
         for path in directory.glob("*.json"):
             try:
                 item = _read_pending(path)
-                items.append((item.get("start_offset", 0), path, item))
+                items.append((item.get("start_offset", 0), path,
+                              item.get("window_id", item.get("id", path.stem))))
             except FileNotFoundError:
                 continue
             except (OSError, ValueError) as exc:
                 failures.append({"path": str(path), "error": str(exc)})
     failed_windows = set()
-    for _, path, item in sorted(items, key=lambda entry: (entry[0], str(entry[1]))):
-        window = item.get("window_id", item.get("id", path.stem))
+    for _, path, window in sorted(items, key=lambda entry: (entry[0], str(entry[1]))):
         if window in failed_windows:
             continue
         lock_id = hashlib.sha256(str(window).encode("utf-8")).hexdigest()
         try:
-            with _session_lock(root, "queue-" + lock_id, timeout=130, state=store.paths.state):
-                if not path.exists():
+            with _session_lock(root, "queue-" + lock_id, timeout=130, state=store.paths.write_state):
+                try:
+                    item = _read_pending(path)
+                except FileNotFoundError:
                     continue
-                item = _read_pending(path)
                 try:
                     changed = _process_checkpoint(store, window, item, model, effort)
                 except _PROCESS_ERRORS as exc:
@@ -65,11 +66,8 @@ def _process_checkpoint(store, window, item, model, effort):
     if item["id"] in processed_ids:
         return False
 
-    content = item.get("content")
-    if not isinstance(content, list) or not all(isinstance(block, str) for block in content):
-        raise ValueError("Invalid pending content")
-    content = [_redact(block) for block in content]
-    prior_summary = {key: _sanitize(previous[key]) for key in _SUMMARY_FIELDS if key in previous}
+    content = [_redact(block) for block in item["content"]]
+    prior_summary = {key: _sanitize(previous[key]) for key in SUMMARY_FIELDS if key in previous}
     question = _redact(item.get("question") or prior_summary.get("question", ""))
     closed = item.get("event") == "ResearchEnd"
     checked = item.get("evidence_version") == 1
@@ -158,7 +156,10 @@ def pending_info(path, item):
 def _read_pending(path):
     if path.resolve() != path:
         raise ValueError(f"Checkpoint escapes its storage location: {path}")
-    item = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        item = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ValueError(f"Invalid checkpoint: {path}") from exc
     if (not isinstance(item, dict) or not isinstance(item.get("content"), list)
             or not all(isinstance(block, str) for block in item["content"])):
         raise ValueError(f"Invalid checkpoint: {path}")

@@ -104,8 +104,8 @@ class QueueTests(unittest.TestCase):
                   "decisions": [], "tests": ["Ran the local CLI"]}
         summarize.side_effect = [result, {**result, "sources": ["https://example.test/invented"]},
                                  {**result, "sources": [url]}]
-        self.assertEqual(len(process_pending(self.root)["failures"]), 1)
-        self.assertEqual(len(process_pending(self.root)["failures"]), 1)
+        self.assertIn("omitted captured sources", process_pending(self.root)["failures"][0]["error"])
+        self.assertIn("absent from captured evidence", process_pending(self.root)["failures"][0]["error"])
         self.assertIsNone(KnowledgeStore(self.root).get("one"))
         self.assertEqual(search_pending(self.root, "Primary guide")[0]["status"], "needs_attention")
         self.assertEqual(process_pending(self.root)["processed"], ["one"])

@@ -42,6 +42,10 @@ python -m knowledge_factory search "AI adoption" --project "C:/Projects/CE"
 
 새 기록과 보류 체크포인트는 `git rev-parse --git-common-dir`이 알려 주는 폴더 아래
 `knowledge-factory/`에 저장된다. 같은 컴퓨터의 연결 작업 트리가 이를 공유한다.
+Desktop의 작업 트리에서 공용 폴더에 쓸 수 없으면 현재 작업 트리의
+`.context/compound-engineering/knowledge-factory/`에 저장한다. 연결된 작업 트리는
+그 기록도 함께 조회한다. 보류 항목은 기록한 작업 트리에서 재처리할 수 있다.
+이 방식으로 기록한 작업 트리를 제거하기 전에는 기록을 별도로 보존한다.
 기존 작업 트리의 `docs/knowledge/` 기록도 읽으며, 기존 기록을 갱신해도 원본이 남는다.
 두 곳에서 같은 ID의 내용이 독립적으로 변경되었으면 충돌 경로를 알려 준다.
 활성 조사 표시는 해당 작업 트리의 `.context/compound-engineering/knowledge-factory/`에 둔다.

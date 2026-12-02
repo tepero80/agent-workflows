@@ -38,7 +38,10 @@ class KnowledgeStore:
     def __init__(self, root):
         self.paths = ProjectPaths(root)
         self.root = self.paths.root
-        self.records = self.paths.records
+
+    @property
+    def records(self):
+        return self.paths.records
 
     def capture(self, record):
         if not isinstance(record, dict) or not record.get("title"):
@@ -52,7 +55,7 @@ class KnowledgeStore:
             raise ValueError("A record id cannot be empty")
         path = self._record_path(identifier)
         data.setdefault("history", [])
-        with _session_lock(self.root, "record-" + path.stem, state=self.paths.state):
+        with _session_lock(self.root, "record-" + path.stem, state=self.paths.write_state):
             current = self._current_version(self._record_versions(path.name))
             if current is not None:
                 return current[0]
@@ -64,22 +67,27 @@ class KnowledgeStore:
         return current[1] if current else None
 
     def _get_version(self, identifier):
-        return self._current_version(self._record_versions(self._record_path(identifier).name))
+        return self._current_version(self._record_versions(self._record_name(identifier)))
 
     def _record_path(self, identifier):
+        return self.records / self._record_name(identifier)
+
+    @staticmethod
+    def _record_name(identifier):
         name = hashlib.sha256(str(identifier).encode("utf-8")).hexdigest()
-        return self.records / (name + ".json")
+        return name + ".json"
 
     def update(self, path, changes, *, expected=None):
         path = Path(path).resolve()
-        if path.parent not in self.paths.record_directories() or path.suffix != ".json":
+        directories = self.paths.record_directories()
+        if path.parent not in directories or path.suffix != ".json":
             raise ValueError("Record must be inside the knowledge store")
         target = self._record_path(self._read_record(path)["id"])
-        with _session_lock(self.root, "record-" + target.stem, state=self.paths.state):
-            versions = self._record_versions(target.name)
+        with _session_lock(self.root, "record-" + target.stem, state=self.paths.write_state):
+            versions = self._record_versions(target.name, directories)
             if path.name != target.name:
                 versions.append((path, self._read_record(path)))
-            _, data = self._current_version(versions)
+            current, data = self._current_version(versions)
             if expected is not None and data != expected:
                 raise ValueError("The research record changed while this checkpoint was processing")
             previous = {key: value for key, value in data.items() if key != "history"}
@@ -90,14 +98,16 @@ class KnowledgeStore:
                 raise ValueError("A record id cannot change")
             if "history" in changes:
                 raise ValueError("History is managed by the store")
+            if all(key in data and data[key] == value for key, value in changes.items()):
+                return current
             data.update(copy.deepcopy(changes))
             data["history"] = history + [previous]
             self._replace(target, data)
         return target
 
-    def _record_versions(self, filename):
+    def _record_versions(self, filename, directories=None):
         versions = []
-        for directory in self.paths.record_directories():
+        for directory in directories if directories is not None else self.paths.record_directories():
             path = directory / filename
             try:
                 versions.append((path, self._read_record(path)))
@@ -113,13 +123,19 @@ class KnowledgeStore:
             history = record.get("history", [])
             if not isinstance(history, list):
                 raise ValueError(f"Invalid history in {path}")
-            lineage = [{**previous, "history": history[:index]} for index, previous in enumerate(history)
-                       if isinstance(previous, dict)]
-            if all(original == record or {**original, "history": original.get("history", [])} in lineage
+            if all(original == record or KnowledgeStore._in_history(original, history)
                    for _, original in versions):
                 return path, record
         raise ValueError("Conflicting versions of a research record: " + ", ".join(
             str(path) for path, _ in versions))
+
+    @staticmethod
+    def _in_history(record, history):
+        prior = record.get("history", [])
+        if not isinstance(prior, list) or len(prior) >= len(history):
+            return False
+        snapshot = {key: value for key, value in record.items() if key != "history"}
+        return history[len(prior)] == snapshot and history[:len(prior)] == prior
 
     def _replace(self, path, data):
         temporary = self._write_temp(data)

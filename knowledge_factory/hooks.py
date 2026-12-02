@@ -316,7 +316,7 @@ def main():
             result = (start(root, args.session, args.transcript, args.question) if args.action == "start"
                       else end(root, args.session, args.transcript))
             print(json.dumps(result))
-    except (CaptureError, OSError, ValueError) as exc:
+    except (CaptureError, OSError, ValueError, subprocess.CalledProcessError) as exc:
         if args.action == "hook":
             response = {"systemMessage": "Knowledge Factory: " + str(exc)}
             if event.get("hook_event_name") == "PreCompact":

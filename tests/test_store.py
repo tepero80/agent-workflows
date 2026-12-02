@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from knowledge_factory.store import KnowledgeStore
 
@@ -123,10 +124,22 @@ class KnowledgeStoreTests(unittest.TestCase):
         original = next(path for path in paths if path.is_relative_to(main))
         updated = second.update(original, {"summary": "updated", "sources": ["https://example.test/new"]})
         self.assertTrue(original.exists())
-        self.assertIn(updated, [match["path"] for match in first.search("Legacy discovery")])
+        visible = {updated, *(path for path in paths if path != original)}
+        for store in (first, second):
+            self.assertEqual({match["path"] for match in store.search("Legacy discovery")}, visible)
         current = first.get("legacy-main")
         self.assertEqual(current["sources"], ["https://example.test/new"])
         self.assertEqual(current["history"][0]["sources"], ["https://example.test/old"])
+        with patch("knowledge_factory.paths.ProjectPaths._can_write", return_value=False):
+            limited = KnowledgeStore(linked)
+            local = limited.capture({"id": "restricted", "title": "Restricted Desktop evidence"})
+            self.assertTrue(local.is_relative_to(linked))
+            changed = limited.update(updated, {"summary": "updated from restricted checkout"})
+            self.assertTrue(changed.is_relative_to(linked))
+            self.assertEqual(KnowledgeStore(main).get("legacy-main")["summary"],
+                             "updated from restricted checkout")
+        self.assertEqual(first.search("Restricted Desktop evidence")[0]["path"], local)
+        self.assertEqual(KnowledgeStore(other).search("Restricted Desktop evidence"), [])
         duplicate = linked / "docs" / "knowledge" / original.name
         duplicate.write_text(json.dumps({"id": "legacy-main", "title": "Diverged"}), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "Conflicting"):
