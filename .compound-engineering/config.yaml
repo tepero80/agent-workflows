@@ -5,3 +5,5 @@ plan_skip_scoping_confirm: true
 cross_model_review_mode: off
 work_engine_mode: off
 auto_babysit: true
+pr_teaching_section: true
+pr_teaching_archive: true
