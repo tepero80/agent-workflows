@@ -76,8 +76,8 @@ class HookTests(unittest.TestCase):
         hooks.end(self.root, self.event["session_id"], self.transcript)
         directory = self.root / ".context/compound-engineering/knowledge-factory/pending"
         records = [json.loads(path.read_text(encoding="utf-8")) for path in directory.glob("*.json")]
-        self.assertEqual(len(records), 2)
-        self.assertEqual(records[0]["window_id"], records[1]["window_id"])
+        self.assertEqual(len(records), 3)
+        self.assertEqual(len({record["window_id"] for record in records}), 1)
 
     def test_simultaneous_hooks_do_not_duplicate_data(self):
         hooks.start(self.root, self.event["session_id"], self.transcript)
@@ -119,14 +119,37 @@ class HookTests(unittest.TestCase):
             {"type": "world_state", "payload": {}},
             {"type": "response_item", "payload": {
                 "type": "custom_tool_call_output",
-                "output": [{"type": "text", "text": "synthetic result"}]}},
+                "output": [{"type": "input_text", "text": "synthetic input"},
+                           {"type": "output_text", "text": "synthetic result"}]}},
         ]
         with self.transcript.open("a", encoding="utf-8") as output:
             for event in events:
                 output.write(json.dumps(event) + "\n")
         self.assertEqual(hooks.end(self.root, self.event["session_id"], self.transcript)["saved"], 1)
         pending = list((self.root / ".context/compound-engineering/knowledge-factory/pending").glob("*.json"))
-        self.assertIn("synthetic result", pending[0].read_text(encoding="utf-8"))
+        saved = "\n".join(path.read_text(encoding="utf-8") for path in pending)
+        self.assertIn("synthetic result", saved)
+        self.assertIn("synthetic input", saved)
+
+    def test_end_writes_a_final_checkpoint_even_after_precompact_saved_all_text(self):
+        hooks.start(self.root, self.event["session_id"], self.transcript)
+        self.append("source https://example.test/guide")
+        hooks.handle_event(self.event, self.root)
+        hooks.end(self.root, self.event["session_id"], self.transcript)
+        directory = self.root / ".context/compound-engineering/knowledge-factory/pending"
+        items = {item["event"]: item for item in
+                 (json.loads(path.read_text(encoding="utf-8")) for path in directory.glob("*.json"))}
+        self.assertEqual(items["ResearchEnd"]["content"], [])
+        self.assertEqual(items["PreCompact"]["end_offset"], items["ResearchEnd"]["start_offset"])
+
+    def test_second_redaction_preserves_public_evidence_and_removes_url_credentials(self):
+        original = ('API_KEY=synthetic-key\nPublic source: https://example.test/handbook\n'
+                    'Private link: https://test:synthetic(pass)word@example.test/guide?sig=synthetic-signature')
+        redacted = hooks._redact(original)
+        self.assertEqual(hooks._redact(redacted), redacted)
+        self.assertIn("https://example.test/handbook", redacted)
+        for sensitive in ("synthetic-key", "synthetic(pass)word", "synthetic-signature"):
+            self.assertNotIn(sensitive, redacted)
 
     def test_inter_agent_metadata_does_not_interrupt_capture(self):
         hooks.start(self.root, self.event["session_id"], self.transcript)
@@ -136,7 +159,7 @@ class HookTests(unittest.TestCase):
         self.append("second research observation")
         self.assertEqual(hooks.end(self.root, self.event["session_id"], self.transcript)["saved"], 1)
         pending = list((self.root / ".context/compound-engineering/knowledge-factory/pending").glob("*.json"))
-        saved = pending[0].read_text(encoding="utf-8")
+        saved = "\n".join(path.read_text(encoding="utf-8") for path in pending)
         self.assertIn("first research observation", saved)
         self.assertIn("second research observation", saved)
 
@@ -162,6 +185,14 @@ class HookTests(unittest.TestCase):
         self.assertNotIn("next-secret", hooks._redact('password="unterminated-secret\nnext-secret'))
         self.assertNotIn("synthetic-key-data", hooks._redact(
             "-----BEGIN PRIVATE KEY-----\nsynthetic-key-data\n-----END PRIVATE KEY-----"))
+
+    def test_unterminated_escaped_value_is_redacted_without_stalling(self):
+        script = ("from knowledge_factory.hooks import _redact; "
+                  "print(_redact('password=' + chr(34) + chr(92) * 80 + 'synthetic-unfinished'))")
+        result = subprocess.run([sys.executable, "-c", script], timeout=5, check=True,
+                                capture_output=True, text=True)
+        self.assertIn("REDACTED", result.stdout)
+        self.assertNotIn("synthetic-unfinished", result.stdout)
 
     def test_precompact_capture_error_stops_compaction(self):
         output = io.StringIO()

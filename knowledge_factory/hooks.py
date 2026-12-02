@@ -13,13 +13,16 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from knowledge_factory.evidence import redact_url_credentials, source_urls
+from knowledge_factory.paths import ProjectPaths, json_files, local_state, project_root
+
 
 class CaptureError(Exception):
     """The requested checkpoint could not be safely captured."""
 
 
 def _state_root(root):
-    return Path(root) / ".context" / "compound-engineering" / "knowledge-factory"
+    return local_state(root)
 
 
 def _validate_session(session):
@@ -47,8 +50,8 @@ def _atomic_json(path, value):
 
 
 @contextmanager
-def _session_lock(root, session, timeout=2):
-    lock = _state_root(root) / "locks" / (_validate_session(session) + ".lock")
+def _session_lock(root, session, timeout=2, *, state=None):
+    lock = (state or _state_root(root)) / "locks" / (_validate_session(session) + ".lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout
     stream = lock.open("a+b")
@@ -100,7 +103,7 @@ def _transcript_path(path):
         raise CaptureError("transcript is unavailable") from exc
 
 
-def start(root, session, transcript):
+def start(root, session, transcript, question=None):
     """Start a marked research window at the end of this transcript."""
     transcript = _transcript_path(transcript)
     with _session_lock(root, session):
@@ -111,23 +114,25 @@ def start(root, session, transcript):
                 raise CaptureError("research window already active")
         _atomic_json(marker, {"active": True, "transcript": str(transcript),
                               "offset": transcript.stat().st_size,
+                              "question": _redact(question) if question else "",
                               "window_id": uuid.uuid4().hex})
     return {"active": True}
 
 
 def _redact(text):
+    text = redact_url_credentials(text)
     text = re.sub(r"(?is)-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?-----END [^-\r\n]*PRIVATE KEY-----",
                   "[REDACTED PRIVATE KEY]", text)
     name = r"\b[a-z0-9_-]*(?:api[_-]?key|access[_-]?key|access[_-]?token|token|password|secret|private[_-]?key|authorization)[a-z0-9_-]*"
     if re.search(rf"(?i){name}\\+[\"']\s*[:=]", text):
         return "[REDACTED ESCAPED SENSITIVE CONTENT]"
-    if re.search(rf"(?i){name}[\"']?\s*[:=]\s*[{{\[]", text):
+    if re.search(rf"(?i){name}[\"']?\s*[:=]\s*(?!\[REDACTED\](?=[\s,;}}\]]|$))[{{\[]", text):
         return "[REDACTED SENSITIVE STRUCTURED CONTENT]"
-    text = re.sub(rf"(?is)({name}[\"']?\s*[:=]\s*)([\"'`])(?:\\.|(?!\2).)*\2",
+    text = re.sub(rf"(?is)({name}[\"']?\s*[:=]\s*)([\"'`])(?:\\.|(?!\2)[^\\])*\2",
                   lambda match: match.group(1) + match.group(2) + "[REDACTED]" + match.group(2), text)
     if re.search(rf"(?i){name}[\"']?\s*[:=]\s*[\"'`](?!\[REDACTED\])", text):
         return "[REDACTED INCOMPLETE SENSITIVE CONTENT]"
-    text = re.sub(rf"(?i)({name}[\"']?\s*[:=]\s*[\"']?)[^\"'\s,;}}]+",
+    text = re.sub(rf"(?i)({name}[\"']?\s*[:=][ \t]*[\"'`]?)[^\"'`\s,;}}]+",
                   r"\1[REDACTED]", text)
     text = re.sub(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?)[^\"'\r\n,;}}]+",
                   r"\1[REDACTED]", text)
@@ -142,6 +147,18 @@ def _extract(data):
     if data and not data.endswith(b"\n"):
         raise CaptureError("transcript ends with an incomplete event")
     output = []
+    cited = []
+    source_omitted = False
+
+    def capture(text, *, cited_by_assistant=False):
+        nonlocal source_omitted
+        safe = _redact(text)
+        if safe.startswith("[REDACTED ") and not source_urls([safe]) and source_urls([text]):
+            source_omitted = True
+        output.append(safe)
+        if cited_by_assistant:
+            cited.extend(source_urls([safe]))
+
     known = {"response_item", "event_msg", "session_meta", "turn_context", "compacted",
              "token_usage_record", "world_state", "inter_agent_communication_metadata"}
     for line in lines:
@@ -159,22 +176,23 @@ def _extract(data):
                 continue
             for block in payload.get("content", []):
                 if isinstance(block, dict) and isinstance(block.get("text"), str):
-                    output.append(_redact(block["text"]))
+                    capture(block["text"], cited_by_assistant=(
+                        payload["role"] == "assistant" and payload.get("channel") == "final"))
         elif payload.get("type") in {"function_call_output", "custom_tool_call_output"}:
             value = payload.get("output")
             if isinstance(value, str):
-                output.append(_redact(value))
+                capture(value)
             elif isinstance(value, list):
                 for block in value:
                     if not isinstance(block, dict) or "type" not in block:
                         raise CaptureError("unsupported tool output format")
-                    if block["type"] == "text":
+                    if block["type"] in {"text", "input_text", "output_text"}:
                         if not isinstance(block.get("text"), str):
                             raise CaptureError("invalid tool output text")
-                        output.append(_redact(block["text"]))
+                        capture(block["text"])
             else:
                 raise CaptureError("unsupported tool output format")
-    return output
+    return output, sorted(set(cited)), source_omitted
 
 
 def _capture(root, session, transcript, event, finish=False):
@@ -204,21 +222,37 @@ def _capture(root, session, transcript, event, finish=False):
                 raise CaptureError("transcript was truncated")
             stream.seek(offset)
             data = stream.read(end_offset - offset)
-        output = _extract(data)
-        if output:
-            identity = hashlib.sha256(f"{session}:{offset}:{end_offset}".encode()).hexdigest()
-            pending = _state_root(root) / "pending" / (identity + ".json")
-            _atomic_json(pending, {
-                "id": identity, "session_id": session, "event": event,
-                "window_id": marker["window_id"],
-                "start_offset": offset, "end_offset": end_offset,
-                "transcript_path": str(transcript), "content": output,
-            })
+        output, cited, source_omitted = _extract(data)
+        close = bool(finish and (output or marker.get("captured") or marker.get("question")))
+        if output or close:
+            directory = ProjectPaths(root).pending
+            if output:
+                _write_checkpoint(directory, marker, session, event, offset, end_offset, output, cited,
+                                  source_omitted=source_omitted)
+            if close:
+                _write_checkpoint(directory, marker, session, event, end_offset, end_offset, [], [], terminal=True)
+            marker["captured"] = True
         marker["offset"] = end_offset
         if finish:
             marker["active"] = False
         _atomic_json(marker_path, marker)
-        return {"saved": int(bool(output))}
+        return {"saved": int(bool(output or close))}
+
+
+def _write_checkpoint(directory, marker, session, event, start_offset, end_offset, content, cited,
+                      *, terminal=False, source_omitted=False):
+    identity = hashlib.sha256(
+        f"{session}:{marker['window_id']}:{start_offset}:{end_offset}:{terminal}".encode()
+    ).hexdigest()
+    path = directory / (identity + ".json")
+    if not path.exists():
+        _atomic_json(path, {
+            "id": identity, "session_id": session, "event": event, "terminal": terminal,
+            "window_id": marker["window_id"], "start_offset": start_offset, "end_offset": end_offset,
+            "question": marker.get("question", ""), "content": content,
+            "evidence_version": 1, "required_sources": cited,
+            "source_omitted": source_omitted,
+        })
 
 
 def end(root, session, transcript):
@@ -260,9 +294,7 @@ def handle_event(event, root):
 
 def _project_root():
     try:
-        return Path(subprocess.check_output(
-            ["git", "rev-parse", "--show-toplevel"], text=True,
-            stderr=subprocess.DEVNULL).strip()).resolve()
+        return project_root()
     except (OSError, subprocess.CalledProcessError) as exc:
         raise CaptureError("project root is unavailable") from exc
 
@@ -275,6 +307,7 @@ def main():
     parser.add_argument("action", choices=["hook", "start", "end"])
     parser.add_argument("--session")
     parser.add_argument("--transcript")
+    parser.add_argument("--question")
     args = parser.parse_args()
     event = {}
     try:
@@ -286,7 +319,8 @@ def main():
                 return
             if event.get("hook_event_name") == "UserPromptSubmit":
                 session = _validate_session(event.get("session_id"))
-                pending = list((_state_root(root) / "pending").glob("*.json"))
+                pending = [path for directory in ProjectPaths(root).pending_directories()
+                           for path in json_files(directory)]
                 if pending:
                     _schedule_processing(root)
                 context = ("Knowledge Factory session: " + session
@@ -299,9 +333,10 @@ def main():
             handle_event(event, root)
             print("{}")
         else:
-            action = start if args.action == "start" else end
-            print(json.dumps(action(root, args.session, args.transcript)))
-    except (CaptureError, OSError, ValueError) as exc:
+            result = (start(root, args.session, args.transcript, args.question) if args.action == "start"
+                      else end(root, args.session, args.transcript))
+            print(json.dumps(result))
+    except (CaptureError, OSError, ValueError, subprocess.CalledProcessError) as exc:
         if args.action == "hook":
             response = {"systemMessage": "Knowledge Factory: " + str(exc)}
             if event.get("hook_event_name") == "PreCompact":

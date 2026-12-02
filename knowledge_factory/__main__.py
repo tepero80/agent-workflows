@@ -6,7 +6,10 @@ from pathlib import Path
 import subprocess
 import sys
 
-from knowledge_factory.queue import process_pending, search_pending
+from knowledge_factory.paths import project_root
+from knowledge_factory.hooks import CaptureError, _redact
+from knowledge_factory.queue import iter_pending, pending_info, process_pending, search_pending_matches
+from knowledge_factory.search import SearchQuery, ranked_results
 from knowledge_factory.store import KnowledgeStore
 
 
@@ -18,6 +21,10 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     find = sub.add_parser("search")
     find.add_argument("query")
+    find.add_argument("--records-only", action="store_true", help="Exclude CE documents")
+    catalog = sub.add_parser("catalog")
+    for command in (find, catalog):
+        command.add_argument("--project", type=Path, help="Root of the project to read")
     update = sub.add_parser("update")
     update.add_argument("path")
     update.add_argument("changes", help="JSON object of corrected fields")
@@ -26,12 +33,14 @@ def main():
     process.add_argument("--effort")
     args = parser.parse_args()
     try:
-        root = Path(subprocess.check_output(
-            ["git", "rev-parse", "--show-toplevel"], text=True
-        ).strip())
-        if args.action == "search":
-            matches = search_pending(root, args.query) + KnowledgeStore(root).search(args.query)
-            print(json.dumps(matches, ensure_ascii=False, default=str))
+        if args.action in {"search", "catalog"} and args.project is not None:
+            root = args.project.resolve()
+            if not root.is_dir():
+                raise ValueError(f"Project directory does not exist: {root}")
+        else:
+            root = project_root()
+        if args.action in {"search", "catalog"}:
+            return _lookup(root, args)
         elif args.action == "update":
             changes = json.loads(args.changes)
             if not isinstance(changes, dict):
@@ -48,10 +57,46 @@ def main():
             print(json.dumps(result, ensure_ascii=False))
             if result["failures"]:
                 return 1
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+    except (CaptureError, OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         print(f"Knowledge Factory: {exc}", file=sys.stderr)
         return 1
     return 0
+
+
+def _lookup(root, args):
+    errors = []
+    store = KnowledgeStore(root)
+    if args.action == "search":
+        query = SearchQuery(args.query)
+        sources = (search_pending_matches(root, query, errors.append),
+                   store.search_matches(query, include_ce=not args.records_only, on_error=errors.append))
+    else:
+        sources = (_catalog_pending(root, errors.append), _catalog_records(store, errors.append))
+    results = []
+    for source in sources:
+        try:
+            results.extend(source)
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            errors.append(exc)
+    if args.action == "search":
+        results = ranked_results(results)
+    print(json.dumps(results, ensure_ascii=False, default=str))
+    for error in errors:
+        print(f"Knowledge Factory: {error}", file=sys.stderr)
+    return int(bool(errors))
+
+
+def _catalog_pending(root, on_error):
+    for path, item in iter_pending(root, on_error):
+        yield {**pending_info(path, item), "question": _redact(item.get("question", "")),
+               "summary": _redact(next(iter(item["content"]), ""))[:240]}
+
+
+def _catalog_records(store, on_error):
+    for path, record in store.iter_records(on_error):
+        yield {"path": path, "title": _redact(record["title"]), "question": _redact(record.get("question", "")),
+               "summary": _redact(record.get("summary", "")), "status": record.get("status", "legacy"),
+               "source_status": record.get("source_status")}
 
 
 if __name__ == "__main__":

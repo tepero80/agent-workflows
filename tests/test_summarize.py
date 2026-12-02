@@ -11,9 +11,12 @@ class SummarizeTests(unittest.TestCase):
     def valid_result(self):
         return {
             "title": "테스트 조사",
+            "question": "어떤 조건인가?",
             "summary": "기록할 조사 결과",
+            "scope": "로컬 테스트 환경",
             "sources": ["https://example.org/source"],
             "findings": ["조건을 확인함"],
+            "finding_evidence": ["환경에서 실패함"],
             "decisions": ["대안을 보류함"],
             "tests": ["환경에서 실패함"],
         }
