@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from knowledge_factory.paths import ProjectPaths
 from knowledge_factory.store import KnowledgeStore
 
 
@@ -91,6 +92,11 @@ class KnowledgeStoreTests(unittest.TestCase):
         path.with_suffix(".lock").write_text("stale", encoding="utf-8")
         self.store.update(path, {"summary": "updated"})
         self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["summary"], "updated")
+
+    def test_write_probe_attempts_a_protected_directory_once(self):
+        with patch.object(Path, "open", side_effect=PermissionError("sandbox denied write")) as attempt:
+            self.assertFalse(ProjectPaths._can_write(self.root))
+        attempt.assert_called_once()
 
     def test_completed_record_requires_new_evidence_to_change_a_conclusion(self):
         path = self.store.capture({"id": "one", "title": "Command test", "summary": "Initial result",

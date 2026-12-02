@@ -3,7 +3,7 @@
 from functools import cached_property
 from pathlib import Path
 import subprocess
-import tempfile
+import uuid
 
 
 def local_state(root):
@@ -68,12 +68,15 @@ class ProjectPaths:
 
     @staticmethod
     def _can_write(directory):
+        probe = directory / (".write-probe-" + uuid.uuid4().hex)
         try:
             directory.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryFile(dir=directory):
-                return True
+            with probe.open("xb"):
+                pass
+            probe.unlink()
         except PermissionError:
             return False
+        return True
 
     def worktrees(self):
         if self.common is None:
