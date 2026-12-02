@@ -122,30 +122,45 @@ def search_pending(root, query):
     return ranked_results(search_pending_matches(root, SearchQuery(query)))
 
 
-def search_pending_matches(root, query):
+def search_pending_matches(root, query, on_error=None):
     if not query.terms:
         return
+    for path, item in iter_pending(root, on_error):
+        text = "\n".join([_redact(item.get("question", "")), *(_redact(block) for block in item["content"])])
+        if (match := query.match(text)) is not None:
+            rank, excerpt = match
+            yield rank, {**pending_info(path, item), "excerpt": excerpt}
+
+
+def iter_pending(root, on_error=None):
     for directory in ProjectPaths(root).pending_directories():
         for path in sorted(directory.glob("*.json")):
             try:
                 item = _read_pending(path)
             except FileNotFoundError:
                 continue
-            text = "\n".join(_redact(block) for block in item["content"])
-            if (match := query.match(text)) is not None:
-                rank, excerpt = match
-                result = {"path": path, "excerpt": excerpt, "pending": True,
-                          "status": "needs_attention" if item.get("error") else "pending"}
-                if item.get("error"):
-                    result["reason"] = item["error"]
-                yield rank, result
+            except (OSError, ValueError) as exc:
+                if on_error is None:
+                    raise
+                on_error(exc)
+                continue
+            yield path, item
+
+
+def pending_info(path, item):
+    result = {"path": path, "pending": True,
+              "status": "needs_attention" if item.get("error") else "pending"}
+    if item.get("error"):
+        result["reason"] = _redact(item["error"])
+    return result
 
 
 def _read_pending(path):
     if path.resolve() != path:
         raise ValueError(f"Checkpoint escapes its storage location: {path}")
     item = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(item, dict):
+    if (not isinstance(item, dict) or not isinstance(item.get("content"), list)
+            or not all(isinstance(block, str) for block in item["content"])):
         raise ValueError(f"Invalid checkpoint: {path}")
     return item
 

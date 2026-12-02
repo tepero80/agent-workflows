@@ -128,25 +128,38 @@ class KnowledgeStore:
         finally:
             temporary.unlink(missing_ok=True)
 
-    def iter_records(self):
+    def iter_records(self, on_error=None):
         groups = {}
         for directory in self.paths.record_directories():
             for path in sorted(directory.glob("*.json")):
-                record = self._read_record(path)
+                try:
+                    record = self._read_record(path)
+                except (OSError, ValueError) as exc:
+                    if on_error is None:
+                        raise
+                    on_error(exc)
+                    continue
                 groups.setdefault(str(record["id"]), []).append((path, record))
         for versions in groups.values():
-            yield self._current_version(versions)
+            try:
+                yield self._current_version(versions)
+            except ValueError as exc:
+                if on_error is None:
+                    raise
+                on_error(exc)
 
     def search(self, query):
         return ranked_results(self.search_matches(SearchQuery(query)))
 
-    def search_matches(self, query):
+    def search_matches(self, query, *, include_ce=True, on_error=None):
         if not query.terms:
             return
-        for path, record in self.iter_records():
+        for path, record in self.iter_records(on_error):
             if (match := query.match(json.dumps(record, ensure_ascii=False))) is not None:
                 rank, excerpt = match
-                yield rank, {"path": path, "excerpt": excerpt}
+                yield rank, {"path": path, "excerpt": excerpt, "status": record.get("status", "legacy")}
+        if not include_ce:
+            return
         for directory in ("plans", "solutions", "verification", "ideation"):
             base = self.root / "docs" / directory
             if not base.exists():

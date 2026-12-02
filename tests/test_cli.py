@@ -7,9 +7,29 @@ import unittest
 from pathlib import Path
 
 from knowledge_factory.queue import pending_directory
+from knowledge_factory.store import KnowledgeStore
 
 
 class CliTests(unittest.TestCase):
+    def test_catalog_and_search_return_readable_candidates_with_lookup_errors(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            store = KnowledgeStore(root)
+            valid = store.capture({"title": "Bicycle frame test", "summary": "The frame flexed",
+                                   "status": "complete"})
+            corrupt = store.capture({"title": "Invalid record"})
+            corrupt.write_text("{", encoding="utf-8")
+            env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+            for args in (["catalog"], ["search", "Bicycle frame", "--records-only"]):
+                result = subprocess.run([sys.executable, "-m", "knowledge_factory", *args],
+                                        cwd=root, env=env, capture_output=True, encoding="utf-8")
+                self.assertEqual(result.returncode, 1)
+                [match] = json.loads(result.stdout)
+                self.assertEqual(Path(match["path"]), valid)
+                self.assertEqual(match["status"], "complete")
+                self.assertIn(corrupt.name, result.stderr)
+
     def test_search_can_target_another_project_and_match_pending_evidence(self):
         with tempfile.TemporaryDirectory() as temp:
             workspace = Path(temp)
