@@ -186,6 +186,14 @@ class HookTests(unittest.TestCase):
         self.assertNotIn("synthetic-key-data", hooks._redact(
             "-----BEGIN PRIVATE KEY-----\nsynthetic-key-data\n-----END PRIVATE KEY-----"))
 
+    def test_unterminated_escaped_value_is_redacted_without_stalling(self):
+        script = ("from knowledge_factory.hooks import _redact; "
+                  "print(_redact('password=' + chr(34) + chr(92) * 80 + 'synthetic-unfinished'))")
+        result = subprocess.run([sys.executable, "-c", script], timeout=5, check=True,
+                                capture_output=True, text=True)
+        self.assertIn("REDACTED", result.stdout)
+        self.assertNotIn("synthetic-unfinished", result.stdout)
+
     def test_precompact_capture_error_stops_compaction(self):
         output = io.StringIO()
         with patch("knowledge_factory.hooks._project_root", return_value=self.root), \

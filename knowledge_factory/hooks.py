@@ -128,7 +128,7 @@ def _redact(text):
         return "[REDACTED ESCAPED SENSITIVE CONTENT]"
     if re.search(rf"(?i){name}[\"']?\s*[:=]\s*(?!\[REDACTED\](?=[\s,;}}\]]|$))[{{\[]", text):
         return "[REDACTED SENSITIVE STRUCTURED CONTENT]"
-    text = re.sub(rf"(?is)({name}[\"']?\s*[:=]\s*)([\"'`])(?:\\.|(?!\2).)*\2",
+    text = re.sub(rf"(?is)({name}[\"']?\s*[:=]\s*)([\"'`])(?:\\.|(?!\2)[^\\])*\2",
                   lambda match: match.group(1) + match.group(2) + "[REDACTED]" + match.group(2), text)
     if re.search(rf"(?i){name}[\"']?\s*[:=]\s*[\"'`](?!\[REDACTED\])", text):
         return "[REDACTED INCOMPLETE SENSITIVE CONTENT]"
