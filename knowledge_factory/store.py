@@ -9,9 +9,15 @@ from pathlib import Path
 import tempfile
 import uuid
 
-from knowledge_factory.hooks import _session_lock
-from knowledge_factory.paths import ProjectPaths
+from knowledge_factory.evidence import source_urls, validate_evidence
+from knowledge_factory.hooks import _redact, _session_lock
+from knowledge_factory.paths import ProjectPaths, json_files
 from knowledge_factory.search import SearchQuery, ranked_results
+from knowledge_factory.summarize import SummaryError
+
+_MANAGED_FIELDS = {"status", "source_status", "observed_sources", "required_sources", "capture",
+                   "checkpoints", "processed_checkpoint_ids"}
+_REVISION_FIELDS = {"summary", "scope", "sources", "findings", "finding_evidence"}
 
 class _VisibleText(HTMLParser):
     def __init__(self):
@@ -98,12 +104,43 @@ class KnowledgeStore:
                 raise ValueError("A record id cannot change")
             if "history" in changes:
                 raise ValueError("History is managed by the store")
+            if expected is None:
+                changes = self._manual_changes(data, changes)
             if all(key in data and data[key] == value for key, value in changes.items()):
                 return current
             data.update(copy.deepcopy(changes))
             data["history"] = history + [previous]
             self._replace(target, data)
         return target
+
+    @staticmethod
+    def _manual_changes(data, changes):
+        if _MANAGED_FIELDS.intersection(changes):
+            raise ValueError("Capture status and checkpoint fields are managed by the store")
+        changes = _safe_value(changes)
+        if data.get("status") == "in_progress":
+            raise ValueError("Wait for the investigation to finish before revising its record")
+        if data.get("status") != "complete":
+            return changes
+        if "question" in changes and changes["question"] != data.get("question"):
+            raise ValueError("A different question needs a separate observation")
+        if not any(data.get(key) != changes[key] for key in changes.keys() & _REVISION_FIELDS):
+            return changes
+        if not _REVISION_FIELDS.issubset(changes):
+            raise ValueError("A revision needs a summary, scope, sources, findings and matching evidence excerpts")
+        if not all(isinstance(changes[key], str) and changes[key].strip() for key in ("summary", "scope")):
+            raise ValueError("A revision needs a nonempty summary and scope")
+        for key in ("sources", "findings", "finding_evidence"):
+            if not isinstance(changes[key], list) or not all(isinstance(item, str) for item in changes[key]):
+                raise ValueError(f"A revision needs a text list for {key}")
+        excerpts = changes["finding_evidence"]
+        observed = source_urls(excerpts)
+        try:
+            validate_evidence(changes, excerpts, observed, source_urls(changes["sources"]))
+        except SummaryError as exc:
+            raise ValueError(str(exc)) from exc
+        return {**changes, "observed_sources": observed, "required_sources": [],
+                "source_status": "captured" if observed else "none_observed"}
 
     def _record_versions(self, filename, directories=None):
         versions = []
@@ -147,7 +184,7 @@ class KnowledgeStore:
     def iter_records(self, on_error=None):
         groups = {}
         for directory in self.paths.record_directories():
-            for path in sorted(directory.glob("*.json")):
+            for path in json_files(directory, on_error):
                 try:
                     record = self._read_record(path)
                 except (OSError, ValueError) as exc:
@@ -173,7 +210,7 @@ class KnowledgeStore:
         for path, record in self.iter_records(on_error):
             if (match := query.match(json.dumps(record, ensure_ascii=False))) is not None:
                 rank, excerpt = match
-                yield rank, {"path": path, "excerpt": excerpt, "status": record.get("status", "legacy")}
+                yield rank, {"path": path, "excerpt": _redact(excerpt), "status": record.get("status", "legacy")}
         if not include_ce:
             return
         for directory in ("plans", "solutions", "verification", "ideation"):
@@ -221,3 +258,14 @@ class KnowledgeStore:
                 path.unlink(missing_ok=True)
             raise
         return path
+
+
+def _safe_value(value):
+    if isinstance(value, str):
+        return _redact(value)
+    if isinstance(value, list):
+        return [_safe_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: ("[REDACTED]" if _redact(f"{key}=placeholder") != f"{key}=placeholder"
+                      else _safe_value(item)) for key, item in value.items()}
+    return value

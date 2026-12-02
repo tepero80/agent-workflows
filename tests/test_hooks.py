@@ -76,8 +76,8 @@ class HookTests(unittest.TestCase):
         hooks.end(self.root, self.event["session_id"], self.transcript)
         directory = self.root / ".context/compound-engineering/knowledge-factory/pending"
         records = [json.loads(path.read_text(encoding="utf-8")) for path in directory.glob("*.json")]
-        self.assertEqual(len(records), 2)
-        self.assertEqual(records[0]["window_id"], records[1]["window_id"])
+        self.assertEqual(len(records), 3)
+        self.assertEqual(len({record["window_id"] for record in records}), 1)
 
     def test_simultaneous_hooks_do_not_duplicate_data(self):
         hooks.start(self.root, self.event["session_id"], self.transcript)
@@ -127,8 +127,9 @@ class HookTests(unittest.TestCase):
                 output.write(json.dumps(event) + "\n")
         self.assertEqual(hooks.end(self.root, self.event["session_id"], self.transcript)["saved"], 1)
         pending = list((self.root / ".context/compound-engineering/knowledge-factory/pending").glob("*.json"))
-        self.assertIn("synthetic result", pending[0].read_text(encoding="utf-8"))
-        self.assertIn("synthetic input", pending[0].read_text(encoding="utf-8"))
+        saved = "\n".join(path.read_text(encoding="utf-8") for path in pending)
+        self.assertIn("synthetic result", saved)
+        self.assertIn("synthetic input", saved)
 
     def test_end_writes_a_final_checkpoint_even_after_precompact_saved_all_text(self):
         hooks.start(self.root, self.event["session_id"], self.transcript)
@@ -143,11 +144,11 @@ class HookTests(unittest.TestCase):
 
     def test_second_redaction_preserves_public_evidence_and_removes_url_credentials(self):
         original = ('API_KEY=synthetic-key\nPublic source: https://example.test/handbook\n'
-                    'Private link: https://test:synthetic-password@example.test/guide?sig=synthetic-signature')
+                    'Private link: https://test:synthetic(pass)word@example.test/guide?sig=synthetic-signature')
         redacted = hooks._redact(original)
         self.assertEqual(hooks._redact(redacted), redacted)
         self.assertIn("https://example.test/handbook", redacted)
-        for sensitive in ("synthetic-key", "synthetic-password", "synthetic-signature"):
+        for sensitive in ("synthetic-key", "synthetic(pass)word", "synthetic-signature"):
             self.assertNotIn(sensitive, redacted)
 
     def test_inter_agent_metadata_does_not_interrupt_capture(self):
@@ -158,7 +159,7 @@ class HookTests(unittest.TestCase):
         self.append("second research observation")
         self.assertEqual(hooks.end(self.root, self.event["session_id"], self.transcript)["saved"], 1)
         pending = list((self.root / ".context/compound-engineering/knowledge-factory/pending").glob("*.json"))
-        saved = pending[0].read_text(encoding="utf-8")
+        saved = "\n".join(path.read_text(encoding="utf-8") for path in pending)
         self.assertIn("first research observation", saved)
         self.assertIn("second research observation", saved)
 

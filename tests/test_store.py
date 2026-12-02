@@ -92,6 +92,25 @@ class KnowledgeStoreTests(unittest.TestCase):
         self.store.update(path, {"summary": "updated"})
         self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["summary"], "updated")
 
+    def test_completed_record_requires_new_evidence_to_change_a_conclusion(self):
+        path = self.store.capture({"id": "one", "title": "Command test", "summary": "Initial result",
+                                   "status": "complete", "sources": ["https://example.test/old"]})
+        with self.assertRaisesRegex(ValueError, "evidence excerpts"):
+            self.store.update(path, {"summary": "Unverified change", "sources": []})
+        self.assertEqual(self.store.get("one")["summary"], "Initial result")
+
+        source = "https://example.test/new"
+        changes = {"summary": "New exit status", "scope": "Same CLI and environment",
+                   "findings": ["Exit status was 2"], "finding_evidence": [f"Status: 2. See {source}"],
+                   "sources": [source], "metadata": {"access_token": "synthetic-private-value"}}
+        self.store.update(path, changes)
+        self.store.update(path, changes)
+        record = self.store.get("one")
+        self.assertEqual(record["status"], "complete")
+        self.assertEqual(record["sources"], [source])
+        self.assertEqual([entry["sources"] for entry in record["history"]], [["https://example.test/old"]])
+        self.assertNotIn("synthetic-private-value", path.read_text(encoding="utf-8"))
+
     def test_records_and_legacy_history_are_shared_only_by_linked_worktrees(self):
         main, linked, other = (self.root / name for name in ("main", "linked tree", "other"))
         for command in (

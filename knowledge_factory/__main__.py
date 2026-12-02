@@ -94,8 +94,8 @@ def _catalog_pending(root, on_error):
 
 def _catalog_records(store, on_error):
     for path, record in store.iter_records(on_error):
-        yield {"path": path, "title": record["title"], "question": record.get("question", ""),
-               "summary": record.get("summary", ""), "status": record.get("status", "legacy"),
+        yield {"path": path, "title": _redact(record["title"]), "question": _redact(record.get("question", "")),
+               "summary": _redact(record.get("summary", "")), "status": record.get("status", "legacy"),
                "source_status": record.get("source_status")}
 
 

@@ -20,6 +20,18 @@ def _git(cwd, *arguments):
     )
 
 
+def json_files(directory, on_error=None):
+    try:
+        return sorted(path for path in directory.iterdir() if path.suffix == ".json")
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        if on_error is None:
+            raise
+        on_error(exc)
+        return []
+
+
 class ProjectPaths:
     def __init__(self, root):
         self.root = Path(root).resolve()

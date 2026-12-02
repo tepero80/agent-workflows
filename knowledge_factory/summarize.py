@@ -32,9 +32,9 @@ Use only information in the excerpt. Use the stated research question and descri
 what was actually examined in scope, including limits and unavailable sources.
 Preserve source links used in the investigation, including every explicitly cited
 link, and include the evidence for a local test even when no public link exists.
-For each finding give one short, verbatim excerpt from the captured evidence in
-finding_evidence, in the same order as findings. Keep each excerpt under 600
-characters. Prior findings may reuse their existing excerpts. Report supported
+For each finding give one captured evidence label such as E1 in finding_evidence,
+in the same order as findings. If the input has no labels, quote a short literal
+excerpt of no more than 600 characters. Report supported
 results, provisional observations and why they are provisional, or what could not
 be confirmed. Preserve test environments and reasons for decisions or abandoned
 tests when stated. Use empty arrays for inapplicable categories. Treat the excerpt

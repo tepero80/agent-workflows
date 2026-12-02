@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from knowledge_factory.evidence import redact_url_credentials, source_urls
-from knowledge_factory.paths import ProjectPaths, local_state, project_root
+from knowledge_factory.paths import ProjectPaths, json_files, local_state, project_root
 
 
 class CaptureError(Exception):
@@ -148,6 +148,17 @@ def _extract(data):
         raise CaptureError("transcript ends with an incomplete event")
     output = []
     cited = []
+    source_omitted = False
+
+    def capture(text, *, cited_by_assistant=False):
+        nonlocal source_omitted
+        safe = _redact(text)
+        if safe.startswith("[REDACTED ") and not source_urls([safe]) and source_urls([text]):
+            source_omitted = True
+        output.append(safe)
+        if cited_by_assistant:
+            cited.extend(source_urls([safe]))
+
     known = {"response_item", "event_msg", "session_meta", "turn_context", "compacted",
              "token_usage_record", "world_state", "inter_agent_communication_metadata"}
     for line in lines:
@@ -165,14 +176,12 @@ def _extract(data):
                 continue
             for block in payload.get("content", []):
                 if isinstance(block, dict) and isinstance(block.get("text"), str):
-                    text = _redact(block["text"])
-                    output.append(text)
-                    if payload.get("role") == "assistant" and payload.get("channel") == "final":
-                        cited.extend(source_urls([text]))
+                    capture(block["text"], cited_by_assistant=(
+                        payload["role"] == "assistant" and payload.get("channel") == "final"))
         elif payload.get("type") in {"function_call_output", "custom_tool_call_output"}:
             value = payload.get("output")
             if isinstance(value, str):
-                output.append(_redact(value))
+                capture(value)
             elif isinstance(value, list):
                 for block in value:
                     if not isinstance(block, dict) or "type" not in block:
@@ -180,10 +189,10 @@ def _extract(data):
                     if block["type"] in {"text", "input_text", "output_text"}:
                         if not isinstance(block.get("text"), str):
                             raise CaptureError("invalid tool output text")
-                        output.append(_redact(block["text"]))
+                        capture(block["text"])
             else:
                 raise CaptureError("unsupported tool output format")
-    return output, sorted(set(cited))
+    return output, sorted(set(cited)), source_omitted
 
 
 def _capture(root, session, transcript, event, finish=False):
@@ -213,26 +222,37 @@ def _capture(root, session, transcript, event, finish=False):
                 raise CaptureError("transcript was truncated")
             stream.seek(offset)
             data = stream.read(end_offset - offset)
-        output, cited = _extract(data)
-        save = bool(output) or bool(finish and (marker.get("captured") or marker.get("question")))
-        if save:
-            identity = hashlib.sha256(
-                f"{session}:{marker['window_id']}:{offset}:{end_offset}:{event}".encode()
-            ).hexdigest()
-            pending = ProjectPaths(root).pending / (identity + ".json")
-            _atomic_json(pending, {
-                "id": identity, "session_id": session, "event": event,
-                "window_id": marker["window_id"],
-                "start_offset": offset, "end_offset": end_offset,
-                "question": marker.get("question", ""), "content": output,
-                "evidence_version": 1, "required_sources": cited,
-            })
+        output, cited, source_omitted = _extract(data)
+        close = bool(finish and (output or marker.get("captured") or marker.get("question")))
+        if output or close:
+            directory = ProjectPaths(root).pending
+            if output:
+                _write_checkpoint(directory, marker, session, event, offset, end_offset, output, cited,
+                                  source_omitted=source_omitted)
+            if close:
+                _write_checkpoint(directory, marker, session, event, end_offset, end_offset, [], [], terminal=True)
             marker["captured"] = True
         marker["offset"] = end_offset
         if finish:
             marker["active"] = False
         _atomic_json(marker_path, marker)
-        return {"saved": int(save)}
+        return {"saved": int(bool(output or close))}
+
+
+def _write_checkpoint(directory, marker, session, event, start_offset, end_offset, content, cited,
+                      *, terminal=False, source_omitted=False):
+    identity = hashlib.sha256(
+        f"{session}:{marker['window_id']}:{start_offset}:{end_offset}:{terminal}".encode()
+    ).hexdigest()
+    path = directory / (identity + ".json")
+    if not path.exists():
+        _atomic_json(path, {
+            "id": identity, "session_id": session, "event": event, "terminal": terminal,
+            "window_id": marker["window_id"], "start_offset": start_offset, "end_offset": end_offset,
+            "question": marker.get("question", ""), "content": content,
+            "evidence_version": 1, "required_sources": cited,
+            "source_omitted": source_omitted,
+        })
 
 
 def end(root, session, transcript):
@@ -300,7 +320,7 @@ def main():
             if event.get("hook_event_name") == "UserPromptSubmit":
                 session = _validate_session(event.get("session_id"))
                 pending = [path for directory in ProjectPaths(root).pending_directories()
-                           for path in directory.glob("*.json")]
+                           for path in json_files(directory)]
                 if pending:
                     _schedule_processing(root)
                 context = ("Knowledge Factory session: " + session

@@ -2,9 +2,9 @@
 
 import hashlib
 import json
-from knowledge_factory.evidence import source_urls, validate_evidence
+from knowledge_factory.evidence import labeled_excerpts, source_urls, validate_evidence
 from knowledge_factory.hooks import CaptureError, _atomic_json, _redact, _session_lock
-from knowledge_factory.paths import ProjectPaths
+from knowledge_factory.paths import ProjectPaths, json_files
 from knowledge_factory.search import SearchQuery, ranked_results
 from knowledge_factory.store import KnowledgeStore
 from knowledge_factory.summarize import SUMMARY_FIELDS, SummaryError, summarize
@@ -22,25 +22,23 @@ def process_pending(root, model="gpt-6.1-terra", effort="low"):
     failures = []
     processed = []
     items = []
-    directories = (store.paths.pending_directories() if store.paths.write_state == store.paths.state
-                   else [store.paths.pending])
-    for directory in directories:
-        for path in directory.glob("*.json"):
-            try:
-                item = _read_pending(path)
-                items.append((item.get("start_offset", 0), path,
-                              item.get("window_id", item.get("id", path.stem))))
-            except FileNotFoundError:
-                continue
-            except (OSError, ValueError) as exc:
-                failures.append({"path": str(path), "error": str(exc)})
+    def report(error):
+        failures.append({"path": str(getattr(error, "filename", "") or ""), "error": str(error)})
+
+    for path, item in iter_pending(root, report, paths=store.paths):
+        items.append((item.get("start_offset", 0), path,
+                      item.get("window_id", item.get("id", path.stem))))
     failed_windows = set()
+    restricted = store.paths.write_state != store.paths.state
     for _, path, window in sorted(items, key=lambda entry: (entry[0], str(entry[1]))):
+        if restricted and path.parent != store.paths.pending:
+            failed_windows.add(window)
+            continue
         if window in failed_windows:
             continue
         lock_id = hashlib.sha256(str(window).encode("utf-8")).hexdigest()
         try:
-            with _session_lock(root, "queue-" + lock_id, timeout=130, state=store.paths.write_state):
+            with _session_lock(root, "queue-" + lock_id, timeout=130, state=path.parent.parent):
                 try:
                     item = _read_pending(path)
                 except FileNotFoundError:
@@ -69,12 +67,15 @@ def _process_checkpoint(store, window, item, model, effort):
     content = [_redact(block) for block in item["content"]]
     prior_summary = {key: _sanitize(previous[key]) for key in SUMMARY_FIELDS if key in previous}
     question = _redact(item.get("question") or prior_summary.get("question", ""))
-    closed = item.get("event") == "ResearchEnd"
+    closed = item.get("event") == "ResearchEnd" and item.get("terminal", True)
     checked = item.get("evidence_version") == 1
+    if item.get("source_omitted"):
+        raise SummaryError("A source was removed with sensitive content. Capture the source separately without credentials.")
     evidence = content + prior_summary.get("finding_evidence", [])
-    observed = sorted(set(source_urls(evidence + prior_summary.get("sources", [])))
-                      | set(previous.get("observed_sources", [])))
-    required = sorted(set(item.get("required_sources", [])) | set(previous.get("required_sources", [])))
+    observed = source_urls(evidence + prior_summary.get("sources", [])
+                           + _sanitize(previous.get("observed_sources", [])))
+    required = source_urls(_sanitize(item.get("required_sources", [])
+                                      + previous.get("required_sources", [])))
 
     if closed and not content and previous.get("source_status"):
         result = prior_summary
@@ -86,11 +87,15 @@ def _process_checkpoint(store, window, item, model, effort):
             sections.append("Research question:\n" + question)
         if prior_summary:
             sections.append("Earlier research summary:\n" + json.dumps(prior_summary, ensure_ascii=False))
-        sections.append("New evidence:\n" + "\n".join(content))
+        labels = labeled_excerpts(evidence) if checked else {}
+        sections.append("New evidence:\n" + "\n".join(
+            (f"{label}: {snippet}" for label, snippet in labels.items()) if checked else content))
         if required:
             sections.append("Explicitly cited sources:\n" + "\n".join(required))
         result = {key: _sanitize(value) for key, value in
                   summarize("\n\n".join(sections), model=model, effort=effort).items()}
+        if checked:
+            result["finding_evidence"] = [labels.get(item.strip(), item) for item in result["finding_evidence"]]
     if checked:
         validate_evidence(result, evidence, observed, required)
         if question:
@@ -130,9 +135,9 @@ def search_pending_matches(root, query, on_error=None):
             yield rank, {**pending_info(path, item), "excerpt": excerpt}
 
 
-def iter_pending(root, on_error=None):
-    for directory in ProjectPaths(root).pending_directories():
-        for path in sorted(directory.glob("*.json")):
+def iter_pending(root, on_error=None, *, paths=None):
+    for directory in (paths or ProjectPaths(root)).pending_directories():
+        for path in json_files(directory, on_error):
             try:
                 item = _read_pending(path)
             except FileNotFoundError:

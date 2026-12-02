@@ -1,15 +1,19 @@
 """Keep verifiable source references and excerpts from sanitized research."""
 
 import re
+from textwrap import wrap
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from knowledge_factory.summarize import SummaryError
 
 _URL = re.compile(r"https?://[^\s<>\"'`()\[\]\\]+", re.IGNORECASE)
+_USERINFO = re.compile(r"(https?://)[a-z0-9%._~!$&'()*+,;=:-]+@", re.IGNORECASE)
 _SENSITIVE_PARAMETER = re.compile(r"token|secret|password|key|auth|signature|credential|^(?:sig|code)$", re.I)
 
 
 def redact_url_credentials(text):
+    text = _USERINFO.sub(r"\1", text)
+
     def redact(match):
         original = match.group()
         url = original.rstrip(".,;:")
@@ -30,6 +34,12 @@ def redact_url_credentials(text):
 
 def source_urls(blocks):
     return sorted({match.group().rstrip(".,;:") for block in blocks for match in _URL.finditer(block)})
+
+
+def labeled_excerpts(blocks):
+    snippets = (snippet for block in blocks for line in block.splitlines()
+                for snippet in wrap(line, width=550))
+    return {f"E{index}": snippet for index, snippet in enumerate(snippets, start=1)}
 
 
 def validate_evidence(summary, blocks, observed, required):
