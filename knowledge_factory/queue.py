@@ -2,11 +2,16 @@
 
 import hashlib
 import json
-from knowledge_factory.hooks import CaptureError, _redact, _session_lock
+from knowledge_factory.evidence import source_urls, validate_evidence
+from knowledge_factory.hooks import CaptureError, _atomic_json, _redact, _session_lock
 from knowledge_factory.paths import ProjectPaths
 from knowledge_factory.search import SearchQuery, ranked_results
 from knowledge_factory.store import KnowledgeStore
 from knowledge_factory.summarize import SummaryError, summarize
+
+_PROCESS_ERRORS = (OSError, ValueError, KeyError, SummaryError, CaptureError)
+_SUMMARY_FIELDS = ("title", "question", "summary", "scope", "sources", "findings",
+                   "finding_evidence", "decisions", "tests")
 
 
 def pending_directory(root):
@@ -39,39 +44,77 @@ def process_pending(root, model="gpt-6.1-terra", effort="low"):
                 if not path.exists():
                     continue
                 item = _read_pending(path)
-                content = item.get("content")
-                if not isinstance(content, list) or not all(isinstance(x, str) for x in content):
-                    raise ValueError("Invalid pending content")
-                version = store._get_version(window)
-                previous = version[1] if version else None
-                processed_ids = previous.get("processed_checkpoint_ids", []) if previous else []
-                if item["id"] in processed_ids:
-                    path.unlink()
-                    continue
-                context = "\n".join(content)
-                if previous:
-                    prior_summary = {
-                        key: value for key, value in previous.items()
-                        if key not in {"history", "processed_checkpoint_ids"}
-                    }
-                    context = ("Earlier research summary:\n"
-                               + json.dumps(prior_summary, ensure_ascii=False)
-                               + "\nNew evidence:\n" + context)
-                result = summarize(_redact(context), model=model, effort=effort)
-                result["id"] = window
-                result["capture"] = {key: item.get(key) for key in
-                                     ("session_id", "event", "start_offset", "end_offset")}
-                result["processed_checkpoint_ids"] = processed_ids + [item["id"]]
-                if previous:
-                    store.update(version[0], result, expected=previous)
-                else:
-                    store.capture(result)
+                try:
+                    changed = _process_checkpoint(store, window, item, model, effort)
+                except _PROCESS_ERRORS as exc:
+                    _atomic_json(path, {**item, "error": _redact(str(exc))})
+                    raise
                 path.unlink()
-                processed.append(item["id"])
-        except (OSError, ValueError, KeyError, SummaryError, CaptureError) as exc:
+                if changed:
+                    processed.append(item["id"])
+        except _PROCESS_ERRORS as exc:
             failed_windows.add(window)
             failures.append({"path": str(path), "error": str(exc)})
     return {"processed": processed, "failures": failures}
+
+
+def _process_checkpoint(store, window, item, model, effort):
+    version = store._get_version(window)
+    previous = version[1] if version else {}
+    processed_ids = previous.get("processed_checkpoint_ids", [])
+    if item["id"] in processed_ids:
+        return False
+
+    content = item.get("content")
+    if not isinstance(content, list) or not all(isinstance(block, str) for block in content):
+        raise ValueError("Invalid pending content")
+    content = [_redact(block) for block in content]
+    prior_summary = {key: _sanitize(previous[key]) for key in _SUMMARY_FIELDS if key in previous}
+    question = _redact(item.get("question") or prior_summary.get("question", ""))
+    closed = item.get("event") == "ResearchEnd"
+    checked = item.get("evidence_version") == 1
+    evidence = content + prior_summary.get("finding_evidence", [])
+    observed = sorted(set(source_urls(evidence + prior_summary.get("sources", [])))
+                      | set(previous.get("observed_sources", [])))
+    required = sorted(set(item.get("required_sources", [])) | set(previous.get("required_sources", [])))
+
+    if closed and not content and previous.get("source_status"):
+        result = prior_summary
+    else:
+        if checked and not evidence:
+            raise SummaryError("The investigation ended without any captured evidence")
+        sections = []
+        if question:
+            sections.append("Research question:\n" + question)
+        if prior_summary:
+            sections.append("Earlier research summary:\n" + json.dumps(prior_summary, ensure_ascii=False))
+        sections.append("New evidence:\n" + "\n".join(content))
+        if required:
+            sections.append("Explicitly cited sources:\n" + "\n".join(required))
+        result = {key: _sanitize(value) for key, value in
+                  summarize("\n\n".join(sections), model=model, effort=effort).items()}
+    if checked:
+        validate_evidence(result, evidence, observed, required)
+        if question:
+            result["question"] = question
+        result.update(observed_sources=observed, required_sources=required,
+                      source_status="captured" if observed else "none_observed")
+
+    capture = {key: item.get(key) for key in ("session_id", "event", "start_offset", "end_offset")}
+    result.update(id=window, capture=capture, processed_checkpoint_ids=processed_ids + [item["id"]],
+                  checkpoints=[*previous.get("checkpoints", []), {"id": item["id"], **capture}],
+                  status=("complete" if closed else "in_progress") if checked else "legacy")
+    if version:
+        store.update(version[0], result, expected=previous)
+    else:
+        store.capture(result)
+    return True
+
+
+def _sanitize(value):
+    if isinstance(value, list):
+        return [_redact(item) for item in value]
+    return _redact(value)
 
 
 def search_pending(root, query):
@@ -88,10 +131,14 @@ def search_pending_matches(root, query):
                 item = _read_pending(path)
             except FileNotFoundError:
                 continue
-            text = "\n".join(item["content"])
+            text = "\n".join(_redact(block) for block in item["content"])
             if (match := query.match(text)) is not None:
                 rank, excerpt = match
-                yield rank, {"path": path, "excerpt": excerpt, "pending": True}
+                result = {"path": path, "excerpt": excerpt, "pending": True,
+                          "status": "needs_attention" if item.get("error") else "pending"}
+                if item.get("error"):
+                    result["reason"] = item["error"]
+                yield rank, result
 
 
 def _read_pending(path):

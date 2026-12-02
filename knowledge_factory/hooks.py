@@ -13,6 +13,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from knowledge_factory.evidence import redact_url_credentials, source_urls
 from knowledge_factory.paths import ProjectPaths, local_state, project_root
 
 
@@ -102,7 +103,7 @@ def _transcript_path(path):
         raise CaptureError("transcript is unavailable") from exc
 
 
-def start(root, session, transcript):
+def start(root, session, transcript, question=None):
     """Start a marked research window at the end of this transcript."""
     transcript = _transcript_path(transcript)
     with _session_lock(root, session):
@@ -113,23 +114,25 @@ def start(root, session, transcript):
                 raise CaptureError("research window already active")
         _atomic_json(marker, {"active": True, "transcript": str(transcript),
                               "offset": transcript.stat().st_size,
+                              "question": _redact(question) if question else "",
                               "window_id": uuid.uuid4().hex})
     return {"active": True}
 
 
 def _redact(text):
+    text = redact_url_credentials(text)
     text = re.sub(r"(?is)-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?-----END [^-\r\n]*PRIVATE KEY-----",
                   "[REDACTED PRIVATE KEY]", text)
     name = r"\b[a-z0-9_-]*(?:api[_-]?key|access[_-]?key|access[_-]?token|token|password|secret|private[_-]?key|authorization)[a-z0-9_-]*"
     if re.search(rf"(?i){name}\\+[\"']\s*[:=]", text):
         return "[REDACTED ESCAPED SENSITIVE CONTENT]"
-    if re.search(rf"(?i){name}[\"']?\s*[:=]\s*[{{\[]", text):
+    if re.search(rf"(?i){name}[\"']?\s*[:=]\s*(?!\[REDACTED\](?=[\s,;}}\]]|$))[{{\[]", text):
         return "[REDACTED SENSITIVE STRUCTURED CONTENT]"
     text = re.sub(rf"(?is)({name}[\"']?\s*[:=]\s*)([\"'`])(?:\\.|(?!\2).)*\2",
                   lambda match: match.group(1) + match.group(2) + "[REDACTED]" + match.group(2), text)
     if re.search(rf"(?i){name}[\"']?\s*[:=]\s*[\"'`](?!\[REDACTED\])", text):
         return "[REDACTED INCOMPLETE SENSITIVE CONTENT]"
-    text = re.sub(rf"(?i)({name}[\"']?\s*[:=]\s*[\"']?)[^\"'\s,;}}]+",
+    text = re.sub(rf"(?i)({name}[\"']?\s*[:=][ \t]*[\"'`]?)[^\"'`\s,;}}]+",
                   r"\1[REDACTED]", text)
     text = re.sub(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?)[^\"'\r\n,;}}]+",
                   r"\1[REDACTED]", text)
@@ -144,6 +147,7 @@ def _extract(data):
     if data and not data.endswith(b"\n"):
         raise CaptureError("transcript ends with an incomplete event")
     output = []
+    cited = []
     known = {"response_item", "event_msg", "session_meta", "turn_context", "compacted",
              "token_usage_record", "world_state", "inter_agent_communication_metadata"}
     for line in lines:
@@ -161,7 +165,10 @@ def _extract(data):
                 continue
             for block in payload.get("content", []):
                 if isinstance(block, dict) and isinstance(block.get("text"), str):
-                    output.append(_redact(block["text"]))
+                    text = _redact(block["text"])
+                    output.append(text)
+                    if payload.get("role") == "assistant" and payload.get("channel") == "final":
+                        cited.extend(source_urls([text]))
         elif payload.get("type") in {"function_call_output", "custom_tool_call_output"}:
             value = payload.get("output")
             if isinstance(value, str):
@@ -170,13 +177,13 @@ def _extract(data):
                 for block in value:
                     if not isinstance(block, dict) or "type" not in block:
                         raise CaptureError("unsupported tool output format")
-                    if block["type"] == "text":
+                    if block["type"] in {"text", "input_text", "output_text"}:
                         if not isinstance(block.get("text"), str):
                             raise CaptureError("invalid tool output text")
                         output.append(_redact(block["text"]))
             else:
                 raise CaptureError("unsupported tool output format")
-    return output
+    return output, sorted(set(cited))
 
 
 def _capture(root, session, transcript, event, finish=False):
@@ -206,21 +213,26 @@ def _capture(root, session, transcript, event, finish=False):
                 raise CaptureError("transcript was truncated")
             stream.seek(offset)
             data = stream.read(end_offset - offset)
-        output = _extract(data)
-        if output:
-            identity = hashlib.sha256(f"{session}:{offset}:{end_offset}".encode()).hexdigest()
+        output, cited = _extract(data)
+        save = bool(output) or bool(finish and (marker.get("captured") or marker.get("question")))
+        if save:
+            identity = hashlib.sha256(
+                f"{session}:{marker['window_id']}:{offset}:{end_offset}:{event}".encode()
+            ).hexdigest()
             pending = ProjectPaths(root).pending / (identity + ".json")
             _atomic_json(pending, {
                 "id": identity, "session_id": session, "event": event,
                 "window_id": marker["window_id"],
                 "start_offset": offset, "end_offset": end_offset,
-                "transcript_path": str(transcript), "content": output,
+                "question": marker.get("question", ""), "content": output,
+                "evidence_version": 1, "required_sources": cited,
             })
+            marker["captured"] = True
         marker["offset"] = end_offset
         if finish:
             marker["active"] = False
         _atomic_json(marker_path, marker)
-        return {"saved": int(bool(output))}
+        return {"saved": int(save)}
 
 
 def end(root, session, transcript):
@@ -275,6 +287,7 @@ def main():
     parser.add_argument("action", choices=["hook", "start", "end"])
     parser.add_argument("--session")
     parser.add_argument("--transcript")
+    parser.add_argument("--question")
     args = parser.parse_args()
     event = {}
     try:
@@ -300,8 +313,9 @@ def main():
             handle_event(event, root)
             print("{}")
         else:
-            action = start if args.action == "start" else end
-            print(json.dumps(action(root, args.session, args.transcript)))
+            result = (start(root, args.session, args.transcript, args.question) if args.action == "start"
+                      else end(root, args.session, args.transcript))
+            print(json.dumps(result))
     except (CaptureError, OSError, ValueError) as exc:
         if args.action == "hook":
             response = {"systemMessage": "Knowledge Factory: " + str(exc)}

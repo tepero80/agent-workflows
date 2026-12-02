@@ -90,6 +90,31 @@ class QueueTests(unittest.TestCase):
                 second.result()
         self.assertFalse(list(self.pending.glob("*.json")))
 
+    @patch("knowledge_factory.queue.summarize")
+    def test_checkpoint_with_missing_sources_stays_retryable_until_evidence_is_verified(self, summarize):
+        url = "https://example.test/guide"
+        evidence = "Command printed an exit status of 2"
+        self.path.write_text(json.dumps({"id": "one", "event": "ResearchEnd",
+            "evidence_version": 1, "question": "Which exit status was printed?",
+            "content": [f"Primary guide: {url}", evidence]}), encoding="utf-8")
+        result = {"title": "Exit status", "question": "Which exit status was printed?",
+                  "summary": "The command failed", "scope": "One local CLI run",
+                  "sources": [], "findings": ["Read the primary guide", "Exit status was 2"],
+                  "finding_evidence": [f"Primary guide: {url}", evidence],
+                  "decisions": [], "tests": ["Ran the local CLI"]}
+        summarize.side_effect = [result, {**result, "sources": ["https://example.test/invented"]},
+                                 {**result, "sources": [url]}]
+        self.assertEqual(len(process_pending(self.root)["failures"]), 1)
+        self.assertEqual(len(process_pending(self.root)["failures"]), 1)
+        self.assertIsNone(KnowledgeStore(self.root).get("one"))
+        self.assertEqual(search_pending(self.root, "Primary guide")[0]["status"], "needs_attention")
+        self.assertEqual(process_pending(self.root)["processed"], ["one"])
+        record = KnowledgeStore(self.root).get("one")
+        self.assertEqual(record["status"], "complete")
+        self.assertEqual(record["sources"], [url])
+        self.assertEqual(record["finding_evidence"][1], evidence)
+        self.assertFalse(self.path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
