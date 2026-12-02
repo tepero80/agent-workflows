@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from knowledge_factory.paths import project_root
 from knowledge_factory.queue import process_pending, search_pending_matches
 from knowledge_factory.search import SearchQuery, ranked_results
 from knowledge_factory.store import KnowledgeStore
@@ -34,9 +35,7 @@ def main():
             if not root.is_dir():
                 raise ValueError(f"Project directory does not exist: {root}")
         else:
-            root = Path(subprocess.check_output(
-                ["git", "rev-parse", "--show-toplevel"], text=True
-            ).strip())
+            root = project_root()
         if args.action == "search":
             query = SearchQuery(args.query)
             matches = ranked_results(chain(search_pending_matches(root, query),

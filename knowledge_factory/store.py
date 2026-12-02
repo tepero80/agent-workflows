@@ -10,6 +10,7 @@ import tempfile
 import uuid
 
 from knowledge_factory.hooks import _session_lock
+from knowledge_factory.paths import ProjectPaths
 from knowledge_factory.search import SearchQuery, ranked_results
 
 class _VisibleText(HTMLParser):
@@ -32,11 +33,12 @@ class _VisibleText(HTMLParser):
 
 
 class KnowledgeStore:
-    """Keep records under a project root and search their original sources."""
+    """Keep one record history per local repository and read legacy originals."""
 
     def __init__(self, root):
-        self.root = Path(root).resolve()
-        self.records = self.root / "docs" / "knowledge"
+        self.paths = ProjectPaths(root)
+        self.root = self.paths.root
+        self.records = self.paths.records
 
     def capture(self, record):
         if not isinstance(record, dict) or not record.get("title"):
@@ -50,33 +52,36 @@ class KnowledgeStore:
             raise ValueError("A record id cannot be empty")
         path = self._record_path(identifier)
         data.setdefault("history", [])
-        temporary = self._write_temp(data)
-        try:
-            try:
-                os.link(temporary, path)
-            except FileExistsError:
-                pass
-        finally:
-            temporary.unlink(missing_ok=True)
+        with _session_lock(self.root, "record-" + path.stem, state=self.paths.state):
+            current = self._current_version(self._record_versions(path.name))
+            if current is not None:
+                return current[0]
+            self._replace(path, data)
         return path
 
     def get(self, identifier):
-        path = self._record_path(identifier)
-        try:
-            return self._read_record(path)
-        except FileNotFoundError:
-            return None
+        current = self._get_version(identifier)
+        return current[1] if current else None
+
+    def _get_version(self, identifier):
+        return self._current_version(self._record_versions(self._record_path(identifier).name))
 
     def _record_path(self, identifier):
         name = hashlib.sha256(str(identifier).encode("utf-8")).hexdigest()
         return self.records / (name + ".json")
 
-    def update(self, path, changes):
+    def update(self, path, changes, *, expected=None):
         path = Path(path).resolve()
-        if path.parent != self.records.resolve() or path.suffix != ".json":
+        if path.parent not in self.paths.record_directories() or path.suffix != ".json":
             raise ValueError("Record must be inside the knowledge store")
-        with _session_lock(self.root, "record-" + path.stem):
-            data = self._read_record(path)
+        target = self._record_path(self._read_record(path)["id"])
+        with _session_lock(self.root, "record-" + target.stem, state=self.paths.state):
+            versions = self._record_versions(target.name)
+            if path.name != target.name:
+                versions.append((path, self._read_record(path)))
+            _, data = self._current_version(versions)
+            if expected is not None and data != expected:
+                raise ValueError("The research record changed while this checkpoint was processing")
             previous = {key: value for key, value in data.items() if key != "history"}
             history = data.get("history", [])
             if not isinstance(history, list):
@@ -87,12 +92,50 @@ class KnowledgeStore:
                 raise ValueError("History is managed by the store")
             data.update(copy.deepcopy(changes))
             data["history"] = history + [previous]
-            temporary = self._write_temp(data)
+            self._replace(target, data)
+        return target
+
+    def _record_versions(self, filename):
+        versions = []
+        for directory in self.paths.record_directories():
+            path = directory / filename
             try:
-                os.replace(temporary, path)
-            finally:
-                temporary.unlink(missing_ok=True)
-        return path
+                versions.append((path, self._read_record(path)))
+            except FileNotFoundError:
+                continue
+        return versions
+
+    @staticmethod
+    def _current_version(versions):
+        if not versions:
+            return None
+        for path, record in versions:
+            history = record.get("history", [])
+            if not isinstance(history, list):
+                raise ValueError(f"Invalid history in {path}")
+            lineage = [{**previous, "history": history[:index]} for index, previous in enumerate(history)
+                       if isinstance(previous, dict)]
+            if all(original == record or {**original, "history": original.get("history", [])} in lineage
+                   for _, original in versions):
+                return path, record
+        raise ValueError("Conflicting versions of a research record: " + ", ".join(
+            str(path) for path, _ in versions))
+
+    def _replace(self, path, data):
+        temporary = self._write_temp(data)
+        try:
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def iter_records(self):
+        groups = {}
+        for directory in self.paths.record_directories():
+            for path in sorted(directory.glob("*.json")):
+                record = self._read_record(path)
+                groups.setdefault(str(record["id"]), []).append((path, record))
+        for versions in groups.values():
+            yield self._current_version(versions)
 
     def search(self, query):
         return ranked_results(self.search_matches(SearchQuery(query)))
@@ -100,16 +143,18 @@ class KnowledgeStore:
     def search_matches(self, query):
         if not query.terms:
             return
-        for directory in ("knowledge", "plans", "solutions", "verification", "ideation"):
+        for path, record in self.iter_records():
+            if (match := query.match(json.dumps(record, ensure_ascii=False))) is not None:
+                rank, excerpt = match
+                yield rank, {"path": path, "excerpt": excerpt}
+        for directory in ("plans", "solutions", "verification", "ideation"):
             base = self.root / "docs" / directory
             if not base.exists():
                 continue
             for path in sorted(base.rglob("*")):
                 if not path.is_file() or path.suffix.lower() not in {".json", ".md", ".html"}:
                     continue
-                if directory == "knowledge" and path.suffix.lower() == ".json":
-                    text = json.dumps(self._read_record(path), ensure_ascii=False)
-                elif path.suffix.lower() == ".html":
+                if path.suffix.lower() == ".html":
                     parser = _VisibleText()
                     parser.feed(path.read_text(encoding="utf-8-sig"))
                     text = " ".join(parser.parts)
@@ -120,6 +165,8 @@ class KnowledgeStore:
                     yield rank, {"path": path, "excerpt": excerpt}
 
     def _read_record(self, path):
+        if path.resolve() != path:
+            raise ValueError(f"Record escapes its storage location: {path}")
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:

@@ -13,13 +13,15 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from knowledge_factory.paths import ProjectPaths, local_state, project_root
+
 
 class CaptureError(Exception):
     """The requested checkpoint could not be safely captured."""
 
 
 def _state_root(root):
-    return Path(root) / ".context" / "compound-engineering" / "knowledge-factory"
+    return local_state(root)
 
 
 def _validate_session(session):
@@ -47,8 +49,8 @@ def _atomic_json(path, value):
 
 
 @contextmanager
-def _session_lock(root, session, timeout=2):
-    lock = _state_root(root) / "locks" / (_validate_session(session) + ".lock")
+def _session_lock(root, session, timeout=2, *, state=None):
+    lock = (state or _state_root(root)) / "locks" / (_validate_session(session) + ".lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout
     stream = lock.open("a+b")
@@ -207,7 +209,7 @@ def _capture(root, session, transcript, event, finish=False):
         output = _extract(data)
         if output:
             identity = hashlib.sha256(f"{session}:{offset}:{end_offset}".encode()).hexdigest()
-            pending = _state_root(root) / "pending" / (identity + ".json")
+            pending = ProjectPaths(root).pending / (identity + ".json")
             _atomic_json(pending, {
                 "id": identity, "session_id": session, "event": event,
                 "window_id": marker["window_id"],
@@ -260,9 +262,7 @@ def handle_event(event, root):
 
 def _project_root():
     try:
-        return Path(subprocess.check_output(
-            ["git", "rev-parse", "--show-toplevel"], text=True,
-            stderr=subprocess.DEVNULL).strip()).resolve()
+        return project_root()
     except (OSError, subprocess.CalledProcessError) as exc:
         raise CaptureError("project root is unavailable") from exc
 
@@ -286,7 +286,8 @@ def main():
                 return
             if event.get("hook_event_name") == "UserPromptSubmit":
                 session = _validate_session(event.get("session_id"))
-                pending = list((_state_root(root) / "pending").glob("*.json"))
+                pending = [path for directory in ProjectPaths(root).pending_directories()
+                           for path in directory.glob("*.json")]
                 if pending:
                     _schedule_processing(root)
                 context = ("Knowledge Factory session: " + session

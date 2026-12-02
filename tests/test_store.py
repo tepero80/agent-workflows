@@ -1,4 +1,6 @@
+import hashlib
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -88,6 +90,47 @@ class KnowledgeStoreTests(unittest.TestCase):
         path.with_suffix(".lock").write_text("stale", encoding="utf-8")
         self.store.update(path, {"summary": "updated"})
         self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["summary"], "updated")
+
+    def test_records_and_legacy_history_are_shared_only_by_linked_worktrees(self):
+        main, linked, other = (self.root / name for name in ("main", "linked tree", "other"))
+        for command in (
+            ["init", "-q", str(main)],
+            ["-C", str(main), "-c", "user.name=Test", "-c", "user.email=test@example.test",
+             "commit", "-qm", "Initial", "--allow-empty"],
+            ["-C", str(main), "worktree", "add", "-q", "--detach", str(linked)],
+            ["clone", "-q", str(main), str(other)],
+        ):
+            subprocess.run(["git", *command], check=True, capture_output=True)
+
+        first, second = KnowledgeStore(main), KnowledgeStore(linked)
+        path = first.capture({"id": "fresh", "title": "Shared discovery"})
+        self.assertEqual(second.search("Shared discovery")[0]["path"], path)
+        self.assertEqual(KnowledgeStore(other).search("Shared discovery"), [])
+        self.assertFalse(path.is_relative_to(main / "docs"))
+        self.assertFalse(path.is_relative_to(linked))
+
+        for root, identifier in ((main, "legacy-main"), (linked, "legacy-linked")):
+            directory = root / "docs" / "knowledge"
+            directory.mkdir(parents=True)
+            filename = hashlib.sha256(identifier.encode()).hexdigest() + ".json"
+            (directory / filename).write_text(json.dumps({
+                "id": identifier, "title": "Legacy discovery", "summary": "initial",
+                "sources": ["https://example.test/old"],
+            }), encoding="utf-8")
+        paths = [match["path"] for match in first.search("Legacy discovery")]
+        self.assertEqual(len(paths), 2)
+        self.assertEqual(len(second.search("Legacy discovery")), 2)
+        original = next(path for path in paths if path.is_relative_to(main))
+        updated = second.update(original, {"summary": "updated", "sources": ["https://example.test/new"]})
+        self.assertTrue(original.exists())
+        self.assertIn(updated, [match["path"] for match in first.search("Legacy discovery")])
+        current = first.get("legacy-main")
+        self.assertEqual(current["sources"], ["https://example.test/new"])
+        self.assertEqual(current["history"][0]["sources"], ["https://example.test/old"])
+        duplicate = linked / "docs" / "knowledge" / original.name
+        duplicate.write_text(json.dumps({"id": "legacy-main", "title": "Diverged"}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            first.get("legacy-main")
 
 
 if __name__ == "__main__":

@@ -2,46 +2,48 @@
 
 import hashlib
 import json
-from knowledge_factory.hooks import CaptureError, _redact, _session_lock, _state_root
+from knowledge_factory.hooks import CaptureError, _redact, _session_lock
+from knowledge_factory.paths import ProjectPaths
 from knowledge_factory.search import SearchQuery, ranked_results
 from knowledge_factory.store import KnowledgeStore
 from knowledge_factory.summarize import SummaryError, summarize
 
 
 def pending_directory(root):
-    return _state_root(root) / "pending"
+    return ProjectPaths(root).pending
 
 
 def process_pending(root, model="gpt-6.1-terra", effort="low"):
     """Summarize pending checkpoints. Failed entries remain available for retry."""
-    directory = pending_directory(root)
+    store = KnowledgeStore(root)
     failures = []
     processed = []
-    if not directory.exists():
-        return {"processed": processed, "failures": failures}
     items = []
-    for path in directory.glob("*.json"):
-        try:
-            item = json.loads(path.read_text(encoding="utf-8"))
-            items.append((item.get("start_offset", 0), path, item))
-        except (OSError, ValueError) as exc:
-            failures.append({"path": str(path), "error": str(exc)})
+    for directory in store.paths.pending_directories():
+        for path in directory.glob("*.json"):
+            try:
+                item = _read_pending(path)
+                items.append((item.get("start_offset", 0), path, item))
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError) as exc:
+                failures.append({"path": str(path), "error": str(exc)})
     failed_windows = set()
-    store = KnowledgeStore(root)
     for _, path, item in sorted(items, key=lambda entry: (entry[0], str(entry[1]))):
         window = item.get("window_id", item.get("id", path.stem))
         if window in failed_windows:
             continue
         lock_id = hashlib.sha256(str(window).encode("utf-8")).hexdigest()
         try:
-            with _session_lock(root, "queue-" + lock_id, timeout=130):
+            with _session_lock(root, "queue-" + lock_id, timeout=130, state=store.paths.state):
                 if not path.exists():
                     continue
-                item = json.loads(path.read_text(encoding="utf-8"))
+                item = _read_pending(path)
                 content = item.get("content")
                 if not isinstance(content, list) or not all(isinstance(x, str) for x in content):
                     raise ValueError("Invalid pending content")
-                previous = store.get(window)
+                version = store._get_version(window)
+                previous = version[1] if version else None
                 processed_ids = previous.get("processed_checkpoint_ids", []) if previous else []
                 if item["id"] in processed_ids:
                     path.unlink()
@@ -61,7 +63,7 @@ def process_pending(root, model="gpt-6.1-terra", effort="low"):
                                      ("session_id", "event", "start_offset", "end_offset")}
                 result["processed_checkpoint_ids"] = processed_ids + [item["id"]]
                 if previous:
-                    store.update(store._record_path(window), result)
+                    store.update(version[0], result, expected=previous)
                 else:
                     store.capture(result)
                 path.unlink()
@@ -80,14 +82,24 @@ def search_pending(root, query):
 def search_pending_matches(root, query):
     if not query.terms:
         return
-    for path in sorted(pending_directory(root).glob("*.json")):
-        try:
-            item = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            continue
-        text = "\n".join(item["content"])
-        if (match := query.match(text)) is not None:
-            rank, excerpt = match
-            yield rank, {"path": path, "excerpt": excerpt, "pending": True}
+    for directory in ProjectPaths(root).pending_directories():
+        for path in sorted(directory.glob("*.json")):
+            try:
+                item = _read_pending(path)
+            except FileNotFoundError:
+                continue
+            text = "\n".join(item["content"])
+            if (match := query.match(text)) is not None:
+                rank, excerpt = match
+                yield rank, {"path": path, "excerpt": excerpt, "pending": True}
+
+
+def _read_pending(path):
+    if path.resolve() != path:
+        raise ValueError(f"Checkpoint escapes its storage location: {path}")
+    item = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(item, dict):
+        raise ValueError(f"Invalid checkpoint: {path}")
+    return item
 
 
